@@ -1,4 +1,8 @@
-﻿# Backup-CLI
+# Backup-CLI
+
+[![CI](https://github.com/Phanta-Lordon/Backup-CLI/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Phanta-Lordon/Backup-CLI/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Phanta-Lordon/Backup-CLI)](https://github.com/Phanta-Lordon/Backup-CLI/releases/latest)
+![PowerShell](https://img.shields.io/badge/PowerShell-5.1%20%7C%207%2B-5391FE?logo=powershell&logoColor=white)
 
 A lightweight, zero-dependency PowerShell **Terminal UI (TUI)** tool to back up and restore your Windows terminal environment.
 
@@ -9,16 +13,11 @@ A lightweight, zero-dependency PowerShell **Terminal UI (TUI)** tool to back up 
 - **Activity & Audit Logging**: Records backup snapshots, Retention deletions, restore actions (with `.bak_*` paths), schedule changes, and `-Quick` / Scheduled runs in `backup-cli.log` (excluded by `.gitignore`), viewable via `View Activity Log` or `get-backup-log`.
 - **Snapshot Metadata & Size Inspector**: The restore list displays each snapshot's total size (KB / MB), item count, creation timestamp, and source host, inspecting `.zip` archives directly from memory without extracting them to disk until selected.
 - **Selective Restore & Preview**: Selecting a snapshot folder or `.zip` archive in the TUI displays its metadata and manifest items so you can check/uncheck specific Targets or Exporters before restoring.
-- **Scheduled Auto-Backup**: Configure Daily or Weekly silent background backups (`backup-cli -Quick -Scheduled` with `-WindowStyle Hidden`) via Windows Task Scheduler directly from the TUI (no Administrator privileges required).
+- **Scheduled Auto-Backup**: Configure Daily or Weekly silent background backups (`backup-cli -Quick -Scheduled` with `-WindowStyle Hidden`) via Windows Task Scheduler directly from the TUI (typically requires no Administrator privileges).
 - **Automatic Retention (`maxBackups`)**: Keeps the newest `maxBackups` snapshots (default `5`; set `0` for unlimited) and automatically removes older `backup_*` folders and `backup_*.zip` archives after each backup.
 - **Optional Zip Packaging (`compressZip`)**: Toggle `.zip` archive creation right from the TUI (preserving dotfiles and empty directories) and restore directly from `.zip` snapshots via the TUI or `restore-cli` (with Zip Slip path validation).
 - **Modular & Safe**: Back up only what you need. `UserEnvVars` is disabled by default to prevent leaking API keys or tokens, and restoring automatically creates `.bak_<timestamp>` copies before overwriting existing configs.
 - **Zero Dependencies**: Pure PowerShell module compatible with Windows PowerShell 5.1 and PowerShell 7+.
-
-## Demo
-<!-- Add a TUI screenshot or GIF here before publishing, e.g.:
-![Backup-CLI TUI Demo](docs/demo.gif)
--->
 
 ## Auto-Detected Tools & Exporters
 - **Configs**: Windows Terminal, PowerShell (`$PROFILE`), Yazi, Git (`.gitconfig`), SSH (`config`), WSL (`.wslconfig`), Neovim, Starship, Oh My Posh, WezTerm, Alacritty, VS Code, and custom user-defined files or directories.
@@ -26,8 +25,9 @@ A lightweight, zero-dependency PowerShell **Terminal UI (TUI)** tool to back up 
 
 ## Installation
 ```powershell
-git clone https://github.com/Phanta-Lordon/Backup-CLI.git
-cd Backup-CLI
+git clone [https://github.com/Phanta-Lordon/Backup-CLI.git
+cd](https://github.com/Phanta-Lordon/Backup-CLI.git
+cd) Backup-CLI
 .\install.ps1
 ```
 
@@ -60,15 +60,9 @@ backup-cli -DryRun
 ```powershell
 # Preview restore impact without modifying files
 restore-cli "C:\Users\<user>\Documents\Backup-CLI\backup_20261215_093000.zip" -DryRun
-
-# Restore all items from a snapshot folder or .zip archive
 restore-cli "C:\Users\<user>\Documents\Backup-CLI\backup_20261215_093000"
 restore-cli "C:\Users\<user>\Documents\Backup-CLI\backup_20261215_093000.zip"
-
-# Restore only specific Targets or Exporters
 restore-cli "C:\Users\<user>\Documents\Backup-CLI\backup_20261215_093000.zip" -Only PowerShell,GitConfig
-
-# Restore configs only (skip WinGet, pip, and PowerShell module installation)
 restore-cli "C:\Users\<user>\Documents\Backup-CLI\backup_20261215_093000" -SkipPackages
 ```
 
@@ -76,7 +70,6 @@ restore-cli "C:\Users\<user>\Documents\Backup-CLI\backup_20261215_093000" -SkipP
 ```powershell
 # View the latest 20 audit log entries
 get-backup-log
-
 # Filter log entries (e.g. BACKUP, RESTORE, RETENTION, ERROR)
 get-backup-log -Last 10 -Filter RETENTION
 ```
