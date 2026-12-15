@@ -1,4 +1,6 @@
-﻿backup.config.json
+backup.config.json
+profiles/
+last-restore.json
 user_env_vars.json
 *.bak*
 *.log

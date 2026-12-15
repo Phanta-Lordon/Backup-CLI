@@ -1,4 +1,4 @@
-﻿# BackupCLI PowerShell Module: Zero-dependency TUI for Windows terminal backup & restore
+# BackupCLI PowerShell Module: Zero-dependency TUI for Windows terminal backup & restore
 
 $script:ScheduledTaskName = "Backup-CLI Auto Backup"
 
@@ -136,19 +136,126 @@ function New-UniqueIndexedPath {
     }
 }
 
+function Test-IsReparsePoint {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path)) { return $false }
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        return (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+    } catch {
+        return $false
+    }
+}
+
+function Test-ContainsReparsePoint {
+    param([string]$RootPath)
+    if ([string]::IsNullOrWhiteSpace($RootPath) -or -not (Test-Path -LiteralPath $RootPath)) { return $false }
+    if (Test-IsReparsePoint -Path $RootPath) { return $true }
+    if (-not (Test-Path -LiteralPath $RootPath -PathType Container -ErrorAction SilentlyContinue)) { return $false }
+
+    # Walk subdirectories iteratively without -Recurse because PS 5.1 follows directory junctions
+    $queue = New-Object "System.Collections.Generic.Queue[string]"
+    $queue.Enqueue($RootPath)
+    while ($queue.Count -gt 0) {
+        $curr = $queue.Dequeue()
+        $children = @(Get-ChildItem -LiteralPath $curr -Force -ErrorAction SilentlyContinue)
+        foreach ($child in $children) {
+            if (($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                return $true
+            }
+            if ($child.PSIsContainer) {
+                $queue.Enqueue($child.FullName)
+            }
+        }
+    }
+    return $false
+}
+
 function Clear-FileAttributesSafe {
     param([string]$TargetPath)
     if (-not (Test-Path -LiteralPath $TargetPath)) { return }
+    if (Test-IsReparsePoint -Path $TargetPath) { return }
     try {
         $item = Get-Item -LiteralPath $TargetPath -Force -ErrorAction Stop
         $item.Attributes = [System.IO.FileAttributes]::Normal
     } catch {}
     if (Test-Path -LiteralPath $TargetPath -PathType Container -ErrorAction SilentlyContinue) {
-        $children = @(Get-ChildItem -LiteralPath $TargetPath -Recurse -Force -ErrorAction SilentlyContinue)
-        foreach ($c in $children) {
-            try { $c.Attributes = [System.IO.FileAttributes]::Normal } catch {}
+        # Traverse iteratively to avoid following ReparsePoints (junctions/symlinks) in PS 5.1
+        $queue = New-Object "System.Collections.Generic.Queue[string]"
+        $queue.Enqueue($TargetPath)
+        while ($queue.Count -gt 0) {
+            $curr = $queue.Dequeue()
+            $children = @(Get-ChildItem -LiteralPath $curr -Force -ErrorAction SilentlyContinue)
+            foreach ($c in $children) {
+                if (($c.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    continue
+                }
+                try { $c.Attributes = [System.IO.FileAttributes]::Normal } catch {}
+                if ($c.PSIsContainer) {
+                    $queue.Enqueue($c.FullName)
+                }
+            }
         }
     }
+}
+
+function Test-ValidRollbackBakPath {
+    param(
+        [string]$OriginalPath,
+        [string]$BakPath
+    )
+    if (-not (Test-SafeRestoreDestinationPath $OriginalPath) -or -not (Test-SafeRestoreDestinationPath $BakPath)) {
+        return $false
+    }
+    try {
+        $origFull = [System.IO.Path]::GetFullPath($OriginalPath).TrimEnd('\', '/')
+        $bakFull = [System.IO.Path]::GetFullPath($BakPath).TrimEnd('\', '/')
+    } catch {
+        return $false
+    }
+    $origParent = (Split-Path -Path $origFull -Parent).TrimEnd('\', '/')
+    $bakParent = (Split-Path -Path $bakFull -Parent).TrimEnd('\', '/')
+    if (-not $origParent.Equals($bakParent, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $false
+    }
+    $origLeaf = Split-Path -Path $origFull -Leaf
+    $bakLeaf = Split-Path -Path $bakFull -Leaf
+    $pattern = '^' + [regex]::Escape($origLeaf) + '\.bak_\d{14}(_\d+)?$'
+    return ($bakLeaf -imatch $pattern)
+}
+
+function Format-MetadataTimestamp {
+    param(
+        $Value,
+        [string]$OutputFormat = "yyyy-MM-dd HH:mm"
+    )
+    if ($null -eq $Value) { return "Unknown" }
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    if ($Value -is [datetimeoffset]) {
+        return $Value.ToLocalTime().ToString($OutputFormat, $inv)
+    }
+    if ($Value -is [datetime]) {
+        $dt = $Value
+        if ($dt.Kind -eq [System.DateTimeKind]::Utc) {
+            $dt = $dt.ToLocalTime()
+        }
+        return $dt.ToString($OutputFormat, $inv)
+    }
+    $raw = [string]$Value
+    if ([string]::IsNullOrWhiteSpace($raw)) { return "Unknown" }
+    $styles = [System.Globalization.DateTimeStyles]::RoundtripKind
+    $parsedDto = [datetimeoffset]::MinValue
+    if ([datetimeoffset]::TryParse($raw, $inv, $styles, [ref]$parsedDto)) {
+        return $parsedDto.ToLocalTime().ToString($OutputFormat, $inv)
+    }
+    $parsedDt = [datetime]::MinValue
+    if ([datetime]::TryParse($raw, $inv, $styles, [ref]$parsedDt)) {
+        if ($parsedDt.Kind -eq [System.DateTimeKind]::Utc) {
+            $parsedDt = $parsedDt.ToLocalTime()
+        }
+        return $parsedDt.ToString($OutputFormat, $inv)
+    }
+    return $raw
 }
 
 function Update-UserHomeInEnvValue {
@@ -345,6 +452,199 @@ function Get-ConfigFilePath {
     return Join-Path $PSScriptRoot "backup.config.json"
 }
 
+function Get-ProfilesDirectory {
+    return Join-Path $PSScriptRoot "profiles"
+}
+
+function Get-LastRestoreFilePath {
+    return Join-Path $PSScriptRoot "last-restore.json"
+}
+
+function Test-SafeProfileName {
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
+    $trimmed = $Name.Trim()
+    if ($trimmed -notmatch '^[A-Za-z0-9_-]+$') { return $false }
+    if ($trimmed -match '^(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$') { return $false }
+    return (Test-SafeTargetName $trimmed)
+}
+
+function Get-ProfileConfigPath {
+    param([string]$ProfileName = "default")
+    $trimmed = if ([string]::IsNullOrWhiteSpace($ProfileName)) { "default" } else { $ProfileName.Trim() }
+    if ($trimmed -ieq "default") {
+        return (Get-ConfigFilePath)
+    }
+    if (-not (Test-SafeProfileName $trimmed)) {
+        throw (New-HintException -Message "Invalid profile name '$ProfileName'." -Hint "Profile names cannot be empty, contain path separators, or use traversal characters.")
+    }
+    return (Join-Path (Get-ProfilesDirectory) "$trimmed.json")
+}
+
+function Get-ActiveProfileName {
+    $cfgFile = Get-ConfigFilePath
+    if (-not (Test-Path -LiteralPath $cfgFile)) { return "default" }
+    try {
+        $raw = Read-Utf8Text -Path $cfgFile
+        if ([string]::IsNullOrWhiteSpace($raw)) { return "default" }
+        $parsed = $raw | ConvertFrom-Json
+        if ($parsed -and $parsed.PSObject.Properties["activeProfile"]) {
+            $cand = [string]$parsed.activeProfile
+            if ((Test-SafeProfileName $cand) -and ($cand -ieq "default")) { return "default" }
+            if (Test-SafeProfileName $cand) {
+                $profPath = Get-ProfileConfigPath -ProfileName $cand
+                if (Test-Path -LiteralPath $profPath) { return $cand.Trim() }
+            }
+        }
+    } catch {}
+    return "default"
+}
+
+function Set-ActiveProfileName {
+    param([string]$ProfileName)
+    if (-not (Test-SafeProfileName $ProfileName)) {
+        throw (New-HintException -Message "Invalid profile name '$ProfileName'." -Hint "Use letters, digits, hyphens, or underscores.")
+    }
+    $normalized = if ($ProfileName.Trim() -ieq "default") { "default" } else { $ProfileName.Trim() }
+    $targetPath = Get-ProfileConfigPath -ProfileName $normalized
+    if ($normalized -ine "default" -and -not (Test-Path -LiteralPath $targetPath)) {
+        throw (New-HintException -Message "Profile '$normalized' does not exist." -Hint "Create the profile before switching to it.")
+    }
+
+    $rootPath = Get-ConfigFilePath
+    $rootObj = $null
+    if (Test-Path -LiteralPath $rootPath) {
+        try {
+            $raw = Read-Utf8Text -Path $rootPath
+            if (-not [string]::IsNullOrWhiteSpace($raw)) { $rootObj = $raw | ConvertFrom-Json }
+        } catch { $rootObj = $null }
+    }
+    if (-not $rootObj -or ($rootObj -is [System.Array]) -or ($rootObj -is [string]) -or ($rootObj -is [ValueType])) {
+        $rootObj = Scan-InstalledEnvironment
+    } else {
+        $rootObj = Ensure-ConfigDefaults $rootObj
+    }
+    $rootObj | Add-Member -NotePropertyName "activeProfile" -NotePropertyValue $normalized -Force
+    Write-Utf8Text -Path $rootPath -Content (ConvertTo-Json -InputObject $rootObj -Depth 6)
+    return $normalized
+}
+
+function Get-AllProfileNames {
+    $names = New-Object "System.Collections.Generic.List[string]"
+    $names.Add("default")
+    $profDir = Get-ProfilesDirectory
+    if (Test-Path -LiteralPath $profDir -PathType Container) {
+        $files = @(Get-ChildItem -LiteralPath $profDir -File -Filter "*.json" -ErrorAction SilentlyContinue | Sort-Object BaseName)
+        foreach ($f in $files) {
+            if (($f.BaseName -ine "default") -and (Test-SafeProfileName $f.BaseName)) {
+                $names.Add($f.BaseName)
+            }
+        }
+    }
+    return @($names)
+}
+
+function New-BackupProfile {
+    param(
+        [string]$Name,
+        $CloneFromConfig = $null
+    )
+    if (-not (Test-SafeProfileName $Name)) {
+        throw (New-HintException -Message "Invalid profile name '$Name'." -Hint "Use alphanumeric characters, hyphens, or underscores without path separators.")
+    }
+    $trimmed = $Name.Trim()
+    if ($trimmed -ieq "default") {
+        throw (New-HintException -Message "Profile name 'default' is reserved." -Hint "Choose a different profile name.")
+    }
+    $profPath = Get-ProfileConfigPath -ProfileName $trimmed
+    if (Test-Path -LiteralPath $profPath) {
+        throw (New-HintException -Message "Profile '$trimmed' already exists." -Hint "Choose a unique profile name or rename the existing profile.")
+    }
+
+    $cfg = if ($CloneFromConfig) {
+        $copy = ((ConvertTo-Json -InputObject $CloneFromConfig -Depth 6) | ConvertFrom-Json)
+        if ($copy.PSObject.Properties["activeProfile"]) {
+            $copy.PSObject.Properties.Remove("activeProfile")
+        }
+        $copy | Add-Member -NotePropertyName "initialized" -NotePropertyValue $true -Force
+        Ensure-ConfigDefaults $copy
+    } else {
+        Scan-InstalledEnvironment
+    }
+    Save-BackupConfig -Config $cfg -ProfileName $trimmed
+    Write-ActivityLog -Trigger "Interactive" -Action "PROFILE" -Status "OK" -Details "Action=Created | Profile=$trimmed"
+    return $trimmed
+}
+
+function Rename-BackupProfile {
+    param(
+        [string]$OldName,
+        [string]$NewName
+    )
+    if ([string]::IsNullOrWhiteSpace($OldName) -or ($OldName.Trim() -ieq "default")) {
+        throw (New-HintException -Message "The 'default' profile cannot be renamed." -Hint "Select a custom profile to rename.")
+    }
+    if (-not (Test-SafeProfileName $OldName) -or -not (Test-SafeProfileName $NewName)) {
+        throw (New-HintException -Message "Invalid profile name." -Hint "Use letters, digits, hyphens, or underscores, and avoid Windows reserved device names.")
+    }
+    $oldTrim = $OldName.Trim()
+    $newTrim = $NewName.Trim()
+    if ($newTrim -ieq "default") {
+        throw (New-HintException -Message "Profile name 'default' is reserved." -Hint "Choose a different name.")
+    }
+    if ($oldTrim -ceq $newTrim) {
+        throw (New-HintException -Message "Target profile '$newTrim' already has that exact name." -Hint "Choose a different name.")
+    }
+    $oldPath = Get-ProfileConfigPath -ProfileName $oldTrim
+    $newPath = Get-ProfileConfigPath -ProfileName $newTrim
+    if (-not (Test-Path -LiteralPath $oldPath)) {
+        throw (New-HintException -Message "Profile '$oldTrim' not found." -Hint "Check existing profiles before renaming.")
+    }
+    $isCaseOnlyRename = ($oldTrim -ieq $newTrim) -and ($oldTrim -cne $newTrim)
+    if (-not $isCaseOnlyRename -and (Test-Path -LiteralPath $newPath)) {
+        throw (New-HintException -Message "Target profile '$newTrim' already exists." -Hint "Choose a different name.")
+    }
+    $wasActive = ((Get-ActiveProfileName) -ieq $oldTrim)
+    if ($isCaseOnlyRename) {
+        $tempPath = Join-Path (Get-ProfilesDirectory) ("." + [System.Guid]::NewGuid().ToString("N") + ".tmp.json")
+        Move-Item -LiteralPath $oldPath -Destination $tempPath -Force -ErrorAction Stop
+        Move-Item -LiteralPath $tempPath -Destination $newPath -Force -ErrorAction Stop
+    } else {
+        Move-Item -LiteralPath $oldPath -Destination $newPath -Force -ErrorAction Stop
+    }
+    if ($wasActive) {
+        [void](Set-ActiveProfileName -ProfileName $newTrim)
+    }
+    Write-ActivityLog -Trigger "Interactive" -Action "PROFILE" -Status "OK" -Details "Action=Renamed | From=$oldTrim | To=$newTrim"
+    return $newTrim
+}
+
+function Remove-BackupProfile {
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name) -or ($Name.Trim() -ieq "default")) {
+        throw (New-HintException -Message "The 'default' profile cannot be deleted." -Hint "Select a custom profile to delete.")
+    }
+    if (-not (Test-SafeProfileName $Name)) {
+        throw (New-HintException -Message "Invalid profile name '$Name'." -Hint "Provide a valid custom profile name.")
+    }
+    $all = @(Get-AllProfileNames)
+    if ($all.Count -le 1) {
+        throw (New-HintException -Message "Cannot delete the last remaining profile." -Hint "At least one profile must remain configured.")
+    }
+    $trimmed = $Name.Trim()
+    $profPath = Get-ProfileConfigPath -ProfileName $trimmed
+    if (-not (Test-Path -LiteralPath $profPath)) {
+        throw (New-HintException -Message "Profile '$trimmed' not found." -Hint "Verify the profile name.")
+    }
+    $wasActive = ((Get-ActiveProfileName) -ieq $trimmed)
+    Remove-Item -LiteralPath $profPath -Force -ErrorAction Stop
+    if ($wasActive) {
+        [void](Set-ActiveProfileName -ProfileName "default")
+    }
+    Write-ActivityLog -Trigger "Interactive" -Action "PROFILE" -Status "OK" -Details "Action=Deleted | Profile=$trimmed | ActiveSwitchedToDefault=$wasActive"
+    return $wasActive
+}
+
 function Get-ActivityLogPath {
     return Join-Path $PSScriptRoot "backup-cli.log"
 }
@@ -390,9 +690,25 @@ function Get-BackupCliLog {
 }
 
 function Save-BackupConfig {
-    param($Config)
+    param(
+        $Config,
+        [string]$ProfileName = ""
+    )
+    if ([string]::IsNullOrWhiteSpace($ProfileName)) {
+        $ProfileName = Get-ActiveProfileName
+    }
+    $targetPath = Get-ProfileConfigPath -ProfileName $ProfileName
+    if ($ProfileName -ieq "default") {
+        $active = if ($Config.PSObject.Properties["activeProfile"] -and (Test-SafeProfileName ([string]$Config.activeProfile))) {
+            $cand = [string]$Config.activeProfile
+            if ($cand -ieq "default" -or (Test-Path -LiteralPath (Get-ProfileConfigPath -ProfileName $cand))) { $cand.Trim() } else { "default" }
+        } else {
+            Get-ActiveProfileName
+        }
+        $Config | Add-Member -NotePropertyName "activeProfile" -NotePropertyValue $active -Force
+    }
     $json = ConvertTo-Json -InputObject $Config -Depth 6
-    Write-Utf8Text -Path (Get-ConfigFilePath) -Content $json
+    Write-Utf8Text -Path $targetPath -Content $json
 }
 
 function Ensure-ConfigDefaults {
@@ -654,11 +970,8 @@ function Get-BackupSnapshotDetails {
             if ($manifest.PSObject.Properties["hostname"] -and -not [string]::IsNullOrWhiteSpace([string]$manifest.hostname)) {
                 $hostName = [string]$manifest.hostname
             }
-            $createdRaw = if ($manifest.PSObject.Properties["createdAt"]) { [string]$manifest.createdAt } else { "" }
-            $parsedDate = [datetime]::MinValue
-            if (-not [string]::IsNullOrWhiteSpace($createdRaw) -and [datetime]::TryParse($createdRaw, [ref]$parsedDate)) {
-                $createdDisplay = $parsedDate.ToLocalTime().ToString("yyyy-MM-dd HH:mm")
-            }
+            $createdRaw = if ($manifest.PSObject.Properties["createdAt"]) { $manifest.createdAt } else { $null }
+            $createdDisplay = Format-MetadataTimestamp -Value $createdRaw -OutputFormat "yyyy-MM-dd HH:mm"
         }
 
         $metaText = if ($hasManifest) {
@@ -702,19 +1015,27 @@ function Invoke-BackupRetention {
     param(
         [string]$DestinationRoot,
         [int]$MaxBackups,
-        [string]$TriggerMode = "CLI"
+        [string]$TriggerMode = "CLI",
+        [string]$ProfileName = ""
     )
 
     if ($MaxBackups -le 0) { return }
+    $resolvedProfile = if ([string]::IsNullOrWhiteSpace($ProfileName)) { Get-ActiveProfileName } else { $ProfileName.Trim() }
     $toRemove = @(Get-RetentionPruneCandidates -DestinationRoot $DestinationRoot -MaxBackups $MaxBackups -ReserveSlots 0)
     foreach ($old in $toRemove) {
+        if (Test-ContainsReparsePoint -RootPath $old.FullName) {
+            Write-BackupWarning -Message "Skipped removing old backup '$($old.Name)': path is or contains a ReparsePoint (junction/symlink)." -Hint "Inspect and remove junctions/symlinks manually before deleting '$($old.FullName)'."
+            Write-ActivityLog -Trigger $TriggerMode -Action "RETENTION" -Status "WARN" -Details "Profile=$resolvedProfile | Skipped=$($old.Name) | Error=Contains ReparsePoint"
+            continue
+        }
         try {
+            Clear-FileAttributesSafe -TargetPath $old.FullName
             Remove-Item -LiteralPath $old.FullName -Recurse -Force -ErrorAction Stop
             Write-Host "  [Retention] Removed old backup: $($old.Name)" -ForegroundColor DarkGray
-            Write-ActivityLog -Trigger $TriggerMode -Action "RETENTION" -Status "OK" -Details "Removed=$($old.Name) | Reason=Exceeded maxBackups ($MaxBackups)"
+            Write-ActivityLog -Trigger $TriggerMode -Action "RETENTION" -Status "OK" -Details "Profile=$resolvedProfile | Removed=$($old.Name) | Reason=Exceeded maxBackups ($MaxBackups)"
         } catch {
             Write-BackupWarning -Message "Failed to remove old backup '$($old.Name)': $($_.Exception.Message)" -Hint "Close any process or Explorer window locking '$($old.FullName)' and delete it manually if needed."
-            Write-ActivityLog -Trigger $TriggerMode -Action "RETENTION" -Status "WARN" -Details "FailedToRemove=$($old.Name) | Error=$($_.Exception.Message)"
+            Write-ActivityLog -Trigger $TriggerMode -Action "RETENTION" -Status "WARN" -Details "Profile=$resolvedProfile | FailedToRemove=$($old.Name) | Error=$($_.Exception.Message)"
         }
     }
 }
@@ -1109,6 +1430,8 @@ function Show-TuiMultiSelect {
 }
 
 function Start-QuickStartWizard {
+    param([string]$ProfileName = "default")
+
     Clear-SafeConsole
     Write-Host "==================================================" -ForegroundColor Cyan
     Write-Host "  Welcome to Backup-CLI - Quick Start Setup" -ForegroundColor White
@@ -1121,20 +1444,23 @@ function Start-QuickStartWizard {
 
     Write-Host "`nScanning your system for installed terminal tools..." -ForegroundColor Yellow
     $config = Scan-InstalledEnvironment -DefaultDestination $chosenPath
-    Save-BackupConfig $config
+    Save-BackupConfig -Config $config -ProfileName $ProfileName
 
     $detectedNames = @($config.targets.PSObject.Properties | ForEach-Object { $_.Name })
     $summary = if ($detectedNames.Count -gt 0) { $detectedNames -join ", " } else { "None" }
     Write-Host "Detected $($detectedNames.Count) tool(s): $summary" -ForegroundColor Green
     Write-Host "Defaults: Max backups = $($config.maxBackups), Zip compression = $($config.compressZip)" -ForegroundColor DarkGray
-    Write-Host "Configuration saved to $(Get-ConfigFilePath)" -ForegroundColor DarkGray
+    Write-Host "Configuration saved to $(Get-ProfileConfigPath -ProfileName $ProfileName)" -ForegroundColor DarkGray
     Write-Host "`nPress any key to open the Backup-CLI menu..."
     [void](Read-SafeKey)
     return $config
 }
 
 function Add-CustomTargetInteractive {
-    param($Config)
+    param(
+        $Config,
+        [string]$ProfileName = ""
+    )
 
     Clear-SafeConsole
     Write-Host "==================================================" -ForegroundColor Cyan
@@ -1178,13 +1504,16 @@ function Add-CustomTargetInteractive {
         source  = $rawPath
     }
     $Config.targets | Add-Member -NotePropertyName $name -NotePropertyValue $targetEntry -Force
-    Save-BackupConfig $Config
+    Save-BackupConfig -Config $Config -ProfileName $ProfileName
     Write-Host "Saved custom target '$name' ($targetType)." -ForegroundColor Green
     Start-Sleep -Seconds 1
 }
 
 function Set-RetentionLimitInteractive {
-    param($Config)
+    param(
+        $Config,
+        [string]$ProfileName = ""
+    )
 
     Clear-SafeConsole
     $curLabel = if ([int]$Config.maxBackups -gt 0) { "$($Config.maxBackups)" } else { "0 (Unlimited)" }
@@ -1195,7 +1524,7 @@ function Set-RetentionLimitInteractive {
     $parsed = 0
     if ([int]::TryParse($raw.Trim(), [ref]$parsed) -and $parsed -ge 0) {
         $Config.maxBackups = $parsed
-        Save-BackupConfig $Config
+        Save-BackupConfig -Config $Config -ProfileName $ProfileName
         $newLabel = if ($parsed -gt 0) { "keep latest $parsed" } else { "unlimited" }
         Write-Host "Updated retention limit to: $newLabel" -ForegroundColor Green
     } else {
@@ -1450,7 +1779,10 @@ function Get-RestorePreviewLines {
 }
 
 function Invoke-SelectiveRestoreInteractive {
-    param([string]$DestinationRoot)
+    param(
+        [string]$DestinationRoot,
+        [string]$ProfileName = "default"
+    )
 
     $snapshots = @(Get-BackupSnapshotDetails -DestinationRoot $DestinationRoot)
     if ($snapshots.Count -eq 0) {
@@ -1483,12 +1815,8 @@ function Invoke-SelectiveRestoreInteractive {
             return
         }
 
-        $createdRaw = [string]$ctx.Manifest.createdAt
-        $createdDisplay = $createdRaw
-        $parsedDate = [datetime]::MinValue
-        if (-not [string]::IsNullOrWhiteSpace($createdRaw) -and [datetime]::TryParse($createdRaw, [ref]$parsedDate)) {
-            $createdDisplay = $parsedDate.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")
-        }
+        $createdRaw = if ($ctx.Manifest.PSObject.Properties["createdAt"]) { $ctx.Manifest.createdAt } else { $null }
+        $createdDisplay = Format-MetadataTimestamp -Value $createdRaw -OutputFormat "yyyy-MM-dd HH:mm:ss"
         $hostDisplay = if ([string]::IsNullOrWhiteSpace([string]$ctx.Manifest.hostname)) { "Unknown" } else { [string]$ctx.Manifest.hostname }
 
         $selectItems = @()
@@ -1529,7 +1857,7 @@ function Invoke-SelectiveRestoreInteractive {
         }
 
         Clear-SafeConsole
-        Restore-BackupCli -BackupFolder $ctx.WorkingDir -Only $selectedNames -TriggerMode "Interactive" -DisplaySourceName $chosenSnap.Name
+        Restore-BackupCli -BackupFolder $ctx.WorkingDir -Only $selectedNames -Profile $ProfileName -TriggerMode "Interactive" -DisplaySourceName $chosenSnap.Name
         Write-Host "`nPress any key to return to menu..."
         [void](Read-SafeKey)
     } catch {
@@ -1560,7 +1888,8 @@ function Invoke-BackupExecution {
     param(
         $Config,
         [switch]$DryRun,
-        [string]$TriggerMode = "CLI"
+        [string]$TriggerMode = "CLI",
+        [string]$ProfileName = ""
     )
 
     $Config = Ensure-ConfigDefaults $Config
@@ -1788,7 +2117,10 @@ function Invoke-BackupExecution {
         }
     }
 
-    Invoke-BackupRetention -DestinationRoot $destRoot -MaxBackups ([int]$Config.maxBackups) -TriggerMode $TriggerMode
+    $resolvedProfileName = if ([string]::IsNullOrWhiteSpace($ProfileName)) { Get-ActiveProfileName } else { $ProfileName.Trim() }
+    if ($resolvedProfileName -ieq "default") { $resolvedProfileName = "default" }
+
+    Invoke-BackupRetention -DestinationRoot $destRoot -MaxBackups ([int]$Config.maxBackups) -TriggerMode $TriggerMode -ProfileName $resolvedProfileName
     Write-Host "`nSummary: $succeededCount succeeded, $skippedCount skipped, $failedCount failed" -ForegroundColor Cyan
     if ($failedCount -gt 0) {
         Write-Host "  Failed items: $($failedItems -join ', ')" -ForegroundColor Red
@@ -1799,7 +2131,7 @@ function Invoke-BackupExecution {
     $snapLeaf = Split-Path -Path $finalArtifact -Leaf
     $targetsText = if ($backedTargets.Count -gt 0) { $backedTargets -join "," } else { "None" }
     $exportersText = if ($backedExporters.Count -gt 0) { $backedExporters -join "," } else { "None" }
-    $logDetails = "Snapshot=$snapLeaf | Compressed=$isCompressed | Targets=$targetsText | Exporters=$exportersText | Summary=$succeededCount succeeded, $skippedCount skipped, $failedCount failed"
+    $logDetails = "Profile=$resolvedProfileName | Snapshot=$snapLeaf | Compressed=$isCompressed | Targets=$targetsText | Exporters=$exportersText | Summary=$succeededCount succeeded, $skippedCount skipped, $failedCount failed"
     if ($skippedItems.Count -gt 0) { $logDetails += " | Skipped=$($skippedItems -join ',')" }
     if ($failedItems.Count -gt 0) { $logDetails += " | Failed=$($failedItems -join ',')" }
     Write-ActivityLog -Trigger $TriggerMode -Action "BACKUP" -Status $logStatus -Details $logDetails
@@ -1812,6 +2144,7 @@ function Restore-BackupCli {
         [string]$BackupFolder,
         [switch]$SkipPackages,
         [string[]]$Only,
+        [string]$Profile = "",
         [switch]$DryRun,
         [string]$TriggerMode = "CLI",
         [string]$DisplaySourceName = ""
@@ -1819,15 +2152,36 @@ function Restore-BackupCli {
 
     $isDryRun = [bool]$DryRun -or [bool]$WhatIfPreference
     $WhatIfPreference = $false
-    $srcLeaf = if (-not [string]::IsNullOrWhiteSpace($DisplaySourceName)) { $DisplaySourceName } else { Split-Path -Path $BackupFolder -Leaf }
+
+    $resolvedBackupInput = Strip-SurroundingQuotes $BackupFolder
+    if (-not [string]::IsNullOrWhiteSpace($Profile)) {
+        if (-not (Test-SafeProfileName $Profile)) {
+            Write-BackupError -Message "Invalid profile name '$Profile'." -Hint "Profile names cannot contain path separators or traversal segments."
+            return
+        }
+        $profCfg = Get-LoadedBackupConfig -Quick -ProfileName $Profile -TriggerMode $TriggerMode
+        if (-not $profCfg) { return }
+        if (-not [string]::IsNullOrWhiteSpace($resolvedBackupInput) -and -not (Test-Path -LiteralPath $resolvedBackupInput) -and ($resolvedBackupInput -notmatch '[\\/]')) {
+            $profRoot = Resolve-ConfigPath $profCfg.defaultDestination
+            if ($profRoot) {
+                $cand = Join-Path $profRoot $resolvedBackupInput
+                if (Test-Path -LiteralPath $cand) {
+                    $resolvedBackupInput = $cand
+                }
+            }
+        }
+    }
+
+    $auditProfile = if (-not [string]::IsNullOrWhiteSpace($Profile)) { $Profile.Trim() } else { Get-ActiveProfileName }
+    if ($auditProfile -ieq "default") { $auditProfile = "default" }
+    $srcLeaf = if (-not [string]::IsNullOrWhiteSpace($DisplaySourceName)) { $DisplaySourceName } else { Split-Path -Path $resolvedBackupInput -Leaf }
 
     if ($isDryRun) {
-        $cleanedInput = Strip-SurroundingQuotes $BackupFolder
-        if ([string]::IsNullOrWhiteSpace($cleanedInput) -or -not (Test-Path -LiteralPath $cleanedInput)) {
+        if ([string]::IsNullOrWhiteSpace($resolvedBackupInput) -or -not (Test-Path -LiteralPath $resolvedBackupInput)) {
             Write-BackupError -Message "Backup source not found: '$BackupFolder'." -Hint "Verify the folder or .zip path exists, or run 'backup-cli' to pick from available snapshots."
             return
         }
-        $resolvedSrc = (Resolve-Path -LiteralPath $cleanedInput).Path
+        $resolvedSrc = (Resolve-Path -LiteralPath $resolvedBackupInput).Path
         $isZipSrc = (Test-Path -LiteralPath $resolvedSrc -PathType Leaf) -and ($resolvedSrc -imatch '\.zip$')
         if ($isZipSrc) {
             try {
@@ -1871,7 +2225,7 @@ function Restore-BackupCli {
     $ctx = $null
     try {
         try {
-            $ctx = Open-BackupSnapshotSource -Path $BackupFolder
+            $ctx = Open-BackupSnapshotSource -Path $resolvedBackupInput
         } catch {
             $hint = if ($_.Exception.Data -and $_.Exception.Data.Contains("Hint")) { [string]$_.Exception.Data["Hint"] } else { "Verify the snapshot path or .zip archive is valid." }
             Write-BackupError -Message $_.Exception.Message -Hint $hint
@@ -1913,6 +2267,7 @@ function Restore-BackupCli {
         $failedItems = @()
         $restoredItems = @()
         $bakCreatedPaths = @()
+        $rollbackEntries = @()
         $targetsRoot = Join-Path $resolvedBackup "targets"
 
         foreach ($item in $items) {
@@ -1954,6 +2309,13 @@ function Restore-BackupCli {
                                 Copy-Item -LiteralPath $destPath -Destination $bakPath -Force -ErrorAction Stop
                             }
                             $bakCreatedPaths += $bakPath
+                            $bakType = if (Test-Path -LiteralPath $bakPath -PathType Container -ErrorAction SilentlyContinue) { "Directory" } else { "File" }
+                            $rollbackEntries += [ordered]@{
+                                TargetName   = [string]$item.name
+                                OriginalPath = [string]$destPath
+                                BakPath      = [string]$bakPath
+                                Type         = $bakType
+                            }
                             Clear-FileAttributesSafe -TargetPath $destPath
                             Remove-Item -LiteralPath $destPath -Recurse -Force -ErrorAction Stop
                         }
@@ -1992,11 +2354,23 @@ function Restore-BackupCli {
                                 if (Test-Path -LiteralPath $destPath -PathType Container -ErrorAction SilentlyContinue) {
                                     Copy-Item -LiteralPath $destPath -Destination $bakPath -Recurse -Force -ErrorAction Stop
                                     $bakCreatedPaths += $bakPath
+                                    $rollbackEntries += [ordered]@{
+                                        TargetName   = [string]$item.name
+                                        OriginalPath = [string]$destPath
+                                        BakPath      = [string]$bakPath
+                                        Type         = "Directory"
+                                    }
                                     Clear-FileAttributesSafe -TargetPath $destPath
                                     Remove-Item -LiteralPath $destPath -Recurse -Force -ErrorAction Stop
                                 } else {
                                     Copy-Item -LiteralPath $destPath -Destination $bakPath -Force -ErrorAction Stop
                                     $bakCreatedPaths += $bakPath
+                                    $rollbackEntries += [ordered]@{
+                                        TargetName   = [string]$item.name
+                                        OriginalPath = [string]$destPath
+                                        BakPath      = [string]$bakPath
+                                        Type         = "File"
+                                    }
                                     Clear-FileAttributesSafe -TargetPath $destPath
                                 }
                             }
@@ -2187,6 +2561,25 @@ function Restore-BackupCli {
             }
         }
 
+        if ($rollbackEntries.Count -gt 0) {
+            try {
+                $lastRestoreObj = [ordered]@{
+                    restoredAt = (Get-Date).ToString("o", [System.Globalization.CultureInfo]::InvariantCulture)
+                    profile    = $auditProfile
+                    source     = $srcLeaf
+                    entries    = $rollbackEntries
+                }
+                Write-Utf8Text -Path (Get-LastRestoreFilePath) -Content (ConvertTo-Json -InputObject $lastRestoreObj -Depth 5)
+            } catch {
+                Write-BackupWarning -Message "Could not save rollback metadata to '$(Get-LastRestoreFilePath)': $($_.Exception.Message)" -Hint "The .bak_* files are still preserved on disk."
+            }
+        } elseif ($succeededCount -gt 0) {
+            $staleLastRestorePath = Get-LastRestoreFilePath
+            if (Test-Path -LiteralPath $staleLastRestorePath) {
+                Remove-Item -LiteralPath $staleLastRestorePath -Force -ErrorAction SilentlyContinue
+            }
+        }
+
         Write-Host "`nSummary: $succeededCount succeeded, $skippedCount skipped, $failedCount failed" -ForegroundColor Cyan
         if ($failedCount -gt 0) {
             Write-Host "  Failed items: $($failedItems -join ', ')" -ForegroundColor Red
@@ -2196,7 +2589,7 @@ function Restore-BackupCli {
         $logStatus = if ($failedCount -gt 0) { "ERROR" } elseif ($skippedCount -gt 0) { "WARN" } else { "OK" }
         $restoredText = if ($restoredItems.Count -gt 0) { $restoredItems -join "," } else { "None" }
         $bakText = if ($bakCreatedPaths.Count -gt 0) { $bakCreatedPaths -join ";" } else { "None" }
-        $restoreDetails = "Source=$srcLeaf | Restored=$restoredText | BakCreated=$bakText | Summary=$succeededCount succeeded, $skippedCount skipped, $failedCount failed"
+        $restoreDetails = "Profile=$auditProfile | Source=$srcLeaf | Restored=$restoredText | BakCreated=$bakText | Summary=$succeededCount succeeded, $skippedCount skipped, $failedCount failed"
         if ($failedItems.Count -gt 0) { $restoreDetails += " | Failed=$($failedItems -join ',')" }
         Write-ActivityLog -Trigger $TriggerMode -Action "RESTORE" -Status $logStatus -Details $restoreDetails
     } finally {
@@ -2204,20 +2597,531 @@ function Restore-BackupCli {
     }
 }
 
-function Get-LoadedBackupConfig {
+function Remove-BackupSnapshot {
+    [CmdletBinding(SupportsShouldProcess = $true, DefaultParameterSetName = "ByName")]
     param(
-        [switch]$Quick,
+        [Parameter(ParameterSetName = "ByName", Mandatory = $true, Position = 0)]
+        [string]$Name,
+        [Parameter(ParameterSetName = "ByPath", Mandatory = $true)]
+        [string]$Path,
+        [string]$Profile = "",
+        [switch]$DryRun,
+        [switch]$Force,
         [string]$TriggerMode = "CLI"
     )
 
-    $cfgFile = Get-ConfigFilePath
+    $isDryRun = [bool]$DryRun -or [bool]$WhatIfPreference
+    $WhatIfPreference = $false
+
+    $profToUse = if ([string]::IsNullOrWhiteSpace($Profile)) { Get-ActiveProfileName } else { $Profile.Trim() }
+    if (-not (Test-SafeProfileName $profToUse)) {
+        Write-BackupError -Message "Invalid profile name '$Profile'." -Hint "Provide a valid profile name without path separators."
+        return
+    }
+    $cfg = Get-LoadedBackupConfig -Quick -ProfileName $profToUse -ExplicitProfile:(-not [string]::IsNullOrWhiteSpace($Profile)) -TriggerMode $TriggerMode
+    if (-not $cfg) { return }
+
+    $destRoot = Resolve-ConfigPath $cfg.defaultDestination
+    if ([string]::IsNullOrWhiteSpace($destRoot) -or -not (Test-Path -LiteralPath $destRoot -PathType Container -ErrorAction SilentlyContinue)) {
+        Write-BackupError -Message "Backup destination root does not exist: '$destRoot'." -Hint "Verify defaultDestination in your active profile configuration."
+        return
+    }
+    $fullDestRoot = [System.IO.Path]::GetFullPath($destRoot).TrimEnd('\', '/')
+
+    $candidatePath = $null
+    if ($PSCmdlet.ParameterSetName -eq "ByName") {
+        $trimmedName = Strip-SurroundingQuotes $Name
+        if (-not (Test-SafeTargetName $trimmedName)) {
+            Write-BackupError -Message "Rejected unsafe snapshot name '$Name'." -Hint "Snapshot names cannot contain path separators or traversal segments."
+            return
+        }
+        $candidatePath = Join-Path $fullDestRoot $trimmedName
+    } else {
+        $cleanedPath = Strip-SurroundingQuotes $Path
+        if ([string]::IsNullOrWhiteSpace($cleanedPath)) {
+            Write-BackupError -Message "Snapshot path cannot be empty." -Hint "Provide a valid snapshot folder or .zip archive path."
+            return
+        }
+        $candidatePath = if ([System.IO.Path]::IsPathRooted($cleanedPath)) { $cleanedPath } else { Join-Path (Get-Location).Path $cleanedPath }
+    }
+
+    $fullTarget = $null
+    try {
+        $fullTarget = [System.IO.Path]::GetFullPath($candidatePath).TrimEnd('\', '/')
+    } catch {
+        Write-BackupError -Message "Invalid snapshot path '$candidatePath': $($_.Exception.Message)" -Hint "Provide a valid filesystem path inside '$fullDestRoot'."
+        return
+    }
+
+    if ($fullTarget.Equals($fullDestRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+        Write-BackupError -Message "Refused to delete the backup destination root '$fullDestRoot'." -Hint "Specify an individual snapshot folder or .zip file inside '$fullDestRoot'."
+        return
+    }
+    if (-not (Test-PathIsWithinRoot -CandidatePath $fullTarget -RootPath $fullDestRoot)) {
+        Write-BackupError -Message "Refused to delete '$fullTarget': path is outside backup destination root '$fullDestRoot'." -Hint "Safe snapshot deletion only permits removing snapshots stored directly under '$fullDestRoot'."
+        return
+    }
+    $parentDir = (Split-Path -Path $fullTarget -Parent).TrimEnd('\', '/')
+    if (-not $parentDir.Equals($fullDestRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+        Write-BackupError -Message "Refused to delete '$fullTarget': target must be a direct snapshot inside '$fullDestRoot'." -Hint "Specify a top-level snapshot folder or .zip file under '$fullDestRoot'."
+        return
+    }
+
+    $leafName = Split-Path -Path $fullTarget -Leaf
+    if ($leafName -inotmatch '^backup_\d{8}_\d{6}(_\d+)?(\.zip)?$') {
+        Write-BackupError -Message "Refused to delete '$leafName': name does not match snapshot pattern 'backup_YYYYMMDD_HHMMSS[.zip]'." -Hint "Only Backup-CLI snapshot directories and .zip archives can be deleted with this command."
+        return
+    }
+
+    if (-not (Test-Path -LiteralPath $fullTarget)) {
+        Write-BackupError -Message "Snapshot not found: '$fullTarget'." -Hint "Verify the snapshot name or path and try again."
+        return
+    }
+    if (Test-ContainsReparsePoint -RootPath $fullTarget) {
+        Write-BackupError -Message "Refused to delete snapshot '$leafName': path is or contains a ReparsePoint (junction/symlink)." -Hint "Inspect and remove junctions/symlinks inside '$fullTarget' manually before deleting."
+        Write-ActivityLog -Trigger $TriggerMode -Action "DELETE" -Status "ERROR" -Details "Profile=$profToUse | Snapshot=$leafName | Path=$fullTarget | Error=Contains ReparsePoint"
+        return
+    }
+
+    if ($isDryRun) {
+        Write-Host "[DRY-RUN] Would delete snapshot '$leafName' at '$fullTarget' (no files deleted)." -ForegroundColor Cyan
+        return
+    }
+
+    if (-not $Force) {
+        $confirm = Read-Host "Delete snapshot '$leafName' permanently? ([Y]es / [N]o)"
+        if ($confirm -notmatch '^[Yy]') {
+            Write-Host "Snapshot deletion cancelled." -ForegroundColor Yellow
+            return
+        }
+    }
+
+    try {
+        Clear-FileAttributesSafe -TargetPath $fullTarget
+        Remove-Item -LiteralPath $fullTarget -Recurse -Force -ErrorAction Stop
+        Write-Host "  [OK] Deleted snapshot: $leafName" -ForegroundColor Green
+        Write-ActivityLog -Trigger $TriggerMode -Action "DELETE" -Status "OK" -Details "Profile=$profToUse | Snapshot=$leafName | Path=$fullTarget"
+    } catch {
+        Write-BackupError -Message "Failed to delete snapshot '$leafName': $($_.Exception.Message)" -Hint "Close any application locking '$fullTarget' and verify permissions."
+        Write-ActivityLog -Trigger $TriggerMode -Action "DELETE" -Status "ERROR" -Details "Profile=$profToUse | Snapshot=$leafName | Path=$fullTarget | Error=$($_.Exception.Message)"
+    }
+}
+
+function Show-SnapshotDeleteInteractive {
+    param(
+        [string]$DestinationRoot,
+        [string]$ProfileName = "default"
+    )
+
+    $snapshots = @(Get-BackupSnapshotDetails -DestinationRoot $DestinationRoot)
+    if ($snapshots.Count -eq 0) {
+        Clear-SafeConsole
+        Write-Warning "No backup snapshots found in $DestinationRoot."
+        Write-Host "`nPress any key to return to menu..."
+        [void](Read-SafeKey)
+        return
+    }
+
+    $snapLabels = @($snapshots | ForEach-Object { $_.DisplayText })
+    $pick = Show-TuiMenu -Title "Select a Backup Snapshot to Delete" -Subtitle "Up/Down: Move | Enter: Select | Left/Esc/Q: Back" -SubmenuIndices @() -Options $snapLabels
+    if ($pick -lt 0) { return }
+
+    $chosenSnap = $snapshots[$pick]
+    $infoLines = @(
+        "Snapshot : $($chosenSnap.Name)",
+        "Path     : $($chosenSnap.FullName)",
+        "Size     : $($chosenSnap.SizeText) | Items: $($chosenSnap.ItemCount)",
+        "Created  : $($chosenSnap.CreatedAt) | Host: $($chosenSnap.Hostname)"
+    )
+    $confirm = Show-TuiMenu -Title "Confirm Snapshot Deletion" -Subtitle "Up/Down: Move | Enter: Confirm | Left/Esc/Q: Cancel" -InfoLines $infoLines -SubmenuIndices @() -Options @("Confirm & Delete Permanently", "Cancel")
+    if ($confirm -ne 0) { return }
+
+    Clear-SafeConsole
+    Remove-BackupSnapshot -Path $chosenSnap.FullName -Profile $ProfileName -Force -TriggerMode "Interactive"
+    Write-Host "`nPress any key to return to menu..."
+    [void](Read-SafeKey)
+}
+
+function Get-LoadedLastRestoreRecord {
+    $lastRestorePath = Get-LastRestoreFilePath
+    if (-not (Test-Path -LiteralPath $lastRestorePath)) {
+        Write-BackupError -Message "No rollback metadata found at '$lastRestorePath'." -Hint "Rollback is only available after a restore operation creates .bak_* backups."
+        return $null
+    }
+    try {
+        $raw = Read-Utf8Text -Path $lastRestorePath
+        if ([string]::IsNullOrWhiteSpace($raw)) {
+            throw "last-restore.json is empty."
+        }
+        $parsed = $raw | ConvertFrom-Json
+        if (-not $parsed -or -not $parsed.PSObject.Properties["entries"]) {
+            throw "last-restore.json is missing entries."
+        }
+        $entries = @($parsed.entries | Where-Object { $null -ne $_ })
+        if ($entries.Count -eq 0) {
+            throw "No rollback target entries were recorded."
+        }
+        return $parsed
+    } catch {
+        Write-BackupError -Message "Invalid rollback metadata at '$lastRestorePath': $($_.Exception.Message)" -Hint "Restore .bak_* files manually if needed or perform a new restore."
+        return $null
+    }
+}
+
+function Get-RollbackPreviewLines {
+    param($Record)
+
+    $entries = @($Record.entries | Where-Object { $null -ne $_ })
+    $restoredDisplay = Format-MetadataTimestamp -Value $Record.restoredAt -OutputFormat "yyyy-MM-dd HH:mm:ss"
+    $lines = @(
+        "Source Snapshot : $($Record.source)",
+        "Restored At     : $restoredDisplay",
+        "Scope           : Target files/directories only (packages are not rolled back)"
+    )
+
+    foreach ($e in $entries) {
+        $tName = [string]$e.TargetName
+        $origPath = [string]$e.OriginalPath
+        $bakPath = [string]$e.BakPath
+        if (-not (Test-ValidRollbackBakPath -OriginalPath $origPath -BakPath $bakPath)) {
+            $lines += "[BLOCKED]       ${tName}: invalid or mismatched backup path in rollback metadata"
+        } elseif (-not (Test-Path -LiteralPath $bakPath)) {
+            $lines += "[WILL SKIP]     ${tName}: backup '$bakPath' not found"
+        } elseif ((Test-ContainsReparsePoint -RootPath $bakPath) -or ((Test-Path -LiteralPath $origPath) -and (Test-ContainsReparsePoint -RootPath $origPath))) {
+            $lines += "[BLOCKED]       ${tName}: path is or contains a ReparsePoint (junction/symlink)"
+        } elseif (Test-Path -LiteralPath $origPath) {
+            $lines += "[WILL ROLLBACK] ${tName}: '$bakPath' -> '$origPath' (current saved as .pre_rollback_*)"
+        } else {
+            $lines += "[WILL ROLLBACK] ${tName}: '$bakPath' -> '$origPath'"
+        }
+    }
+    return $lines
+}
+
+function Undo-LastRestore {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [switch]$DryRun,
+        [string]$Profile = "",
+        [string]$TriggerMode = "CLI"
+    )
+
+    $isDryRun = [bool]$DryRun -or [bool]$WhatIfPreference
+    $WhatIfPreference = $false
+
+    $record = Get-LoadedLastRestoreRecord
+    if (-not $record) { return }
+
+    if ($isDryRun) {
+        Write-Host "[DRY-RUN] Rollback Preview (no files will be modified):" -ForegroundColor Cyan
+        $previewLines = @(Get-RollbackPreviewLines -Record $record)
+        foreach ($pl in $previewLines) {
+            $color = if ($pl -match '^\[BLOCKED') { "Red" } elseif ($pl -match '^\[WILL SKIP') { "DarkGray" } elseif ($pl -match '^\[WILL ROLLBACK') { "Yellow" } else { "Cyan" }
+            Write-Host "  $pl" -ForegroundColor $color
+        }
+        return
+    }
+
+    $auditProfile = if (-not [string]::IsNullOrWhiteSpace($Profile)) {
+        $Profile.Trim()
+    } elseif ($record.PSObject.Properties["profile"] -and -not [string]::IsNullOrWhiteSpace([string]$record.profile)) {
+        [string]$record.profile
+    } else {
+        Get-ActiveProfileName
+    }
+    if ($auditProfile -ieq "default") { $auditProfile = "default" }
+
+    $entries = @($record.entries | Where-Object { $null -ne $_ })
+    $succeededCount = 0
+    $skippedCount = 0
+    $failedCount = 0
+    $rolledBackItems = @()
+    $failedItems = @()
+
+    Write-Host "Rolling back last restore (Targets only; package installers are not rolled back)..." -ForegroundColor Cyan
+
+    foreach ($e in $entries) {
+        $tName = [string]$e.TargetName
+        $origPath = [string]$e.OriginalPath
+        $bakPath = [string]$e.BakPath
+
+        if (-not (Test-SafeRestoreDestinationPath $origPath) -or -not (Test-SafeRestoreDestinationPath $bakPath)) {
+            $failedCount++
+            $failedItems += $tName
+            Write-BackupError -Message "Blocked rollback for '$tName': unsafe path in rollback record." -Hint "Rollback paths must be rooted, non-root filesystem paths."
+            continue
+        }
+        if (-not (Test-ValidRollbackBakPath -OriginalPath $origPath -BakPath $bakPath)) {
+            $failedCount++
+            $failedItems += $tName
+            Write-BackupError -Message "Blocked rollback for '$tName': BakPath '$bakPath' does not match expected '<OriginalLeaf>.bak_<timestamp>' in the parent directory of '$origPath'." -Hint "Rollback only accepts matching .bak_* snapshots created alongside the original path."
+            continue
+        }
+        if (-not (Test-Path -LiteralPath $bakPath)) {
+            $skippedCount++
+            Write-BackupWarning -Message "Skipped rollback for '$tName': backup path '$bakPath' no longer exists." -Hint "The .bak_* backup may have been moved or deleted."
+            continue
+        }
+        if ((Test-ContainsReparsePoint -RootPath $bakPath) -or ((Test-Path -LiteralPath $origPath) -and (Test-ContainsReparsePoint -RootPath $origPath))) {
+            $failedCount++
+            $failedItems += $tName
+            Write-BackupError -Message "Blocked rollback for '$tName': path is or contains a ReparsePoint (junction/symlink)." -Hint "Remove junctions/symlinks before rolling back '$origPath'."
+            continue
+        }
+
+        $preRollback = $null
+        $origIsDir = $false
+        $origRemoved = $false
+        try {
+            $bakIsDir = Test-Path -LiteralPath $bakPath -PathType Container -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $origPath) {
+                $preRollback = New-UniqueIndexedPath -BasePath "$origPath.pre_rollback_$(Get-Date -Format 'yyyyMMddHHmmss')"
+                $origIsDir = Test-Path -LiteralPath $origPath -PathType Container -ErrorAction SilentlyContinue
+                if ($origIsDir) {
+                    Copy-Item -LiteralPath $origPath -Destination $preRollback -Recurse -Force -ErrorAction Stop
+                    Clear-FileAttributesSafe -TargetPath $origPath
+                    Remove-Item -LiteralPath $origPath -Recurse -Force -ErrorAction Stop
+                    $origRemoved = $true
+                } else {
+                    Copy-Item -LiteralPath $origPath -Destination $preRollback -Force -ErrorAction Stop
+                    Clear-FileAttributesSafe -TargetPath $origPath
+                    if ($bakIsDir) {
+                        Remove-Item -LiteralPath $origPath -Force -ErrorAction Stop
+                        $origRemoved = $true
+                    }
+                }
+            }
+
+            if ($bakIsDir) {
+                [System.IO.Directory]::CreateDirectory($origPath) | Out-Null
+                $children = @(Get-ChildItem -LiteralPath $bakPath -Force -ErrorAction SilentlyContinue)
+                foreach ($ch in $children) {
+                    Copy-Item -LiteralPath $ch.FullName -Destination $origPath -Recurse -Force -ErrorAction Stop
+                }
+            } else {
+                $parent = Split-Path -Path $origPath -Parent
+                if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+                    [System.IO.Directory]::CreateDirectory($parent) | Out-Null
+                }
+                Copy-Item -LiteralPath $bakPath -Destination $origPath -Force -ErrorAction Stop
+            }
+
+            Clear-FileAttributesSafe -TargetPath $bakPath
+            Remove-Item -LiteralPath $bakPath -Recurse -Force -ErrorAction SilentlyContinue
+
+            Write-Host "  [Rolled Back] Target: $tName" -ForegroundColor Green
+            $rolledBackItems += $tName
+            $succeededCount++
+        } catch {
+            $origErr = $_.Exception.Message
+            $recoveryNote = ""
+            if ($origRemoved -and $preRollback -and (Test-Path -LiteralPath $preRollback)) {
+                try {
+                    if (Test-Path -LiteralPath $origPath) {
+                        Clear-FileAttributesSafe -TargetPath $origPath
+                        Remove-Item -LiteralPath $origPath -Recurse -Force -ErrorAction SilentlyContinue
+                    }
+                    if ($origIsDir) {
+                        [System.IO.Directory]::CreateDirectory($origPath) | Out-Null
+                        $preChildren = @(Get-ChildItem -LiteralPath $preRollback -Force -ErrorAction SilentlyContinue)
+                        foreach ($pc in $preChildren) {
+                            Copy-Item -LiteralPath $pc.FullName -Destination $origPath -Recurse -Force -ErrorAction Stop
+                        }
+                    } else {
+                        Copy-Item -LiteralPath $preRollback -Destination $origPath -Force -ErrorAction Stop
+                    }
+                    $recoveryNote = " Original path was recovered from '$preRollback'."
+                } catch {
+                    $recoveryNote = " Recovery from '$preRollback' also failed: $($_.Exception.Message)"
+                }
+            }
+            $failedCount++
+            $failedItems += $tName
+            Write-BackupError -Message "Failed to roll back Target '$tName': $origErr$recoveryNote" -Hint "Close applications using '$origPath' and verify permissions."
+        }
+    }
+
+    if ($failedCount -eq 0 -and $succeededCount -gt 0) {
+        Remove-Item -LiteralPath (Get-LastRestoreFilePath) -Force -ErrorAction SilentlyContinue
+    }
+
+    Write-Host "`nSummary: $succeededCount succeeded, $skippedCount skipped, $failedCount failed" -ForegroundColor Cyan
+    if ($failedCount -gt 0) {
+        Write-Host "  Failed items: $($failedItems -join ', ')" -ForegroundColor Red
+    }
+
+    $logStatus = if ($failedCount -gt 0) { "ERROR" } elseif ($skippedCount -gt 0) { "WARN" } else { "OK" }
+    $rolledText = if ($rolledBackItems.Count -gt 0) { $rolledBackItems -join "," } else { "None" }
+    $details = "Profile=$auditProfile | Source=$($record.source) | RolledBack=$rolledText | Summary=$succeededCount succeeded, $skippedCount skipped, $failedCount failed"
+    if ($failedItems.Count -gt 0) { $details += " | Failed=$($failedItems -join ',')" }
+    Write-ActivityLog -Trigger $TriggerMode -Action "ROLLBACK" -Status $logStatus -Details $details
+}
+
+function Show-RollbackInteractive {
+    param([string]$ProfileName = "")
+    $record = Get-LoadedLastRestoreRecord
+    if (-not $record) {
+        Write-Host "`nPress any key to return to menu..."
+        [void](Read-SafeKey)
+        return
+    }
+
+    $previewLines = @(Get-RollbackPreviewLines -Record $record)
+    $confirm = Show-TuiMenu -Title "Confirm Rollback Preview" -Subtitle "Up/Down: Move | Enter: Confirm | Left/Esc/Q: Cancel" -InfoLines $previewLines -SubmenuIndices @() -Options @("Confirm & Rollback Now", "Cancel")
+    if ($confirm -ne 0) { return }
+
+    Clear-SafeConsole
+    Undo-LastRestore -Profile $ProfileName -TriggerMode "Interactive"
+    Write-Host "`nPress any key to return to menu..."
+    [void](Read-SafeKey)
+}
+
+function Show-ProfileMenuInteractive {
+    param(
+        [string]$CurrentProfile = "default",
+        $CurrentConfig = $null
+    )
+
+    $activeProf = $CurrentProfile
+    while ($true) {
+        $allProfiles = @(Get-AllProfileNames)
+        $infoLines = @(
+            "Active Profile    : $activeProf",
+            "Available Profiles: $($allProfiles -join ', ')"
+        )
+        $options = @(
+            "Switch Active Profile",
+            "Create New Profile",
+            "Rename Profile",
+            "Delete Profile",
+            "Back to Main Menu"
+        )
+        $pick = Show-TuiMenu -Title "Switch Profile [$activeProf]" -InfoLines $infoLines -SubmenuIndices @(0, 2, 3) -Options $options
+        if ($pick -eq -1 -or $pick -eq 4) { break }
+
+        switch ($pick) {
+            0 {
+                $profIdx = Show-TuiMenu -Title "Select Active Profile" -Subtitle "Up/Down: Move | Enter: Activate | Left/Esc/Q: Back" -SubmenuIndices @() -Options $allProfiles
+                if ($profIdx -ge 0) {
+                    try {
+                        $activeProf = Set-ActiveProfileName -ProfileName $allProfiles[$profIdx]
+                        Write-ActivityLog -Trigger "Interactive" -Action "PROFILE" -Status "OK" -Details "Action=Switched | Profile=$activeProf"
+                    } catch {
+                        Clear-SafeConsole
+                        Write-BackupError -Message $_.Exception.Message -Hint "Verify the profile configuration file exists."
+                        Write-Host "`nPress any key to continue..."
+                        [void](Read-SafeKey)
+                    }
+                }
+            }
+            1 {
+                Clear-SafeConsole
+                Write-Host "Create New Profile" -ForegroundColor Cyan
+                $newName = Read-Host "Enter new profile name (leave blank to cancel)"
+                if (-not [string]::IsNullOrWhiteSpace($newName)) {
+                    try {
+                        $createdName = New-BackupProfile -Name $newName -CloneFromConfig $CurrentConfig
+                        $activeProf = Set-ActiveProfileName -ProfileName $createdName
+                        Write-Host "Created and activated profile '$createdName'." -ForegroundColor Green
+                    } catch {
+                        $hint = if ($_.Exception.Data -and $_.Exception.Data.Contains("Hint")) { [string]$_.Exception.Data["Hint"] } else { "Check the profile name and try again." }
+                        Write-BackupError -Message $_.Exception.Message -Hint $hint
+                    }
+                    Write-Host "`nPress any key to continue..."
+                    [void](Read-SafeKey)
+                }
+            }
+            2 {
+                $customProfs = @($allProfiles | Where-Object { $_ -ine "default" })
+                if ($customProfs.Count -eq 0) {
+                    Clear-SafeConsole
+                    Write-BackupWarning -Message "No custom profiles available to rename." -Hint "The 'default' profile cannot be renamed. Create a new profile first."
+                    Write-Host "`nPress any key to continue..."
+                    [void](Read-SafeKey)
+                } else {
+                    $renIdx = Show-TuiMenu -Title "Select Profile to Rename" -Subtitle "Up/Down: Move | Enter: Select | Left/Esc/Q: Back" -SubmenuIndices @() -Options $customProfs
+                    if ($renIdx -ge 0) {
+                        Clear-SafeConsole
+                        $oldName = $customProfs[$renIdx]
+                        Write-Host "Renaming profile '$oldName'" -ForegroundColor Cyan
+                        $newName = Read-Host "Enter new profile name (leave blank to cancel)"
+                        if (-not [string]::IsNullOrWhiteSpace($newName)) {
+                            try {
+                                $renamedTo = Rename-BackupProfile -OldName $oldName -NewName $newName
+                                if ($activeProf -ieq $oldName) { $activeProf = $renamedTo }
+                                Write-Host "Renamed profile '$oldName' to '$renamedTo'." -ForegroundColor Green
+                            } catch {
+                                $hint = if ($_.Exception.Data -and $_.Exception.Data.Contains("Hint")) { [string]$_.Exception.Data["Hint"] } else { "Choose a unique, valid profile name." }
+                                Write-BackupError -Message $_.Exception.Message -Hint $hint
+                            }
+                            Write-Host "`nPress any key to continue..."
+                            [void](Read-SafeKey)
+                        }
+                    }
+                }
+            }
+            3 {
+                $customProfs = @($allProfiles | Where-Object { $_ -ine "default" })
+                if ($customProfs.Count -eq 0) {
+                    Clear-SafeConsole
+                    Write-BackupWarning -Message "No custom profiles available to delete." -Hint "The 'default' profile cannot be deleted."
+                    Write-Host "`nPress any key to continue..."
+                    [void](Read-SafeKey)
+                } else {
+                    $delIdx = Show-TuiMenu -Title "Select Profile to Delete" -Subtitle "Up/Down: Move | Enter: Select | Left/Esc/Q: Back" -SubmenuIndices @() -Options $customProfs
+                    if ($delIdx -ge 0) {
+                        $delTarget = $customProfs[$delIdx]
+                        $delConfirm = Show-TuiMenu -Title "Confirm Profile Deletion" -InfoLines @("Profile: $delTarget") -SubmenuIndices @() -Options @("Confirm & Delete Profile", "Cancel")
+                        if ($delConfirm -eq 0) {
+                            try {
+                                $switchedToDefault = Remove-BackupProfile -Name $delTarget
+                                if ($switchedToDefault -or ($activeProf -ieq $delTarget)) { $activeProf = "default" }
+                                Clear-SafeConsole
+                                Write-Host "Deleted profile '$delTarget'." -ForegroundColor Green
+                            } catch {
+                                Clear-SafeConsole
+                                $hint = if ($_.Exception.Data -and $_.Exception.Data.Contains("Hint")) { [string]$_.Exception.Data["Hint"] } else { "Verify profile state." }
+                                Write-BackupError -Message $_.Exception.Message -Hint $hint
+                            }
+                            Write-Host "`nPress any key to continue..."
+                            [void](Read-SafeKey)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return $activeProf
+}
+
+function Get-LoadedBackupConfig {
+    param(
+        [switch]$Quick,
+        [string]$TriggerMode = "CLI",
+        [string]$ProfileName = "",
+        [switch]$ExplicitProfile
+    )
+
+    $resolvedProfile = if ([string]::IsNullOrWhiteSpace($ProfileName)) { Get-ActiveProfileName } else { $ProfileName.Trim() }
+    if (-not (Test-SafeProfileName $resolvedProfile)) {
+        Write-BackupError -Message "Invalid profile name '$ProfileName'." -Hint "Profile names cannot contain path separators or traversal characters."
+        return $null
+    }
+    if ($resolvedProfile -ieq "default") { $resolvedProfile = "default" }
+
+    $cfgFile = Get-ProfileConfigPath -ProfileName $resolvedProfile
     if (-not (Test-Path -LiteralPath $cfgFile)) {
+        if ($ExplicitProfile -and $resolvedProfile -ine "default") {
+            Write-BackupError -Message "Profile '$resolvedProfile' was not found at '$cfgFile'." -Hint "Run 'backup-cli' -> 'Switch Profile' to create it, or omit -Profile."
+            Write-ActivityLog -Trigger $TriggerMode -Action "CONFIG" -Status "ERROR" -Details "MissingProfile=$resolvedProfile | Path=$cfgFile"
+            return $null
+        }
         if ($Quick) {
             Write-BackupError -Message "Configuration file not found at '$cfgFile'." -Hint "Run 'backup-cli' interactively first to complete the Quick Start wizard."
             Write-ActivityLog -Trigger $TriggerMode -Action "CONFIG" -Status "ERROR" -Details "MissingConfig=$cfgFile"
             return $null
         }
-        return (Start-QuickStartWizard)
+        return (Start-QuickStartWizard -ProfileName $resolvedProfile)
     }
 
     $parsed = $null
@@ -2242,7 +3146,7 @@ function Get-LoadedBackupConfig {
             try {
                 Copy-Item -LiteralPath $cfgFile -Destination "$cfgFile.bak_$(Get-Date -Format 'yyyyMMddHHmmss')" -Force -ErrorAction SilentlyContinue
             } catch {}
-            return (Start-QuickStartWizard)
+            return (Start-QuickStartWizard -ProfileName $resolvedProfile)
         }
         return $null
     }
@@ -2253,7 +3157,7 @@ function Get-LoadedBackupConfig {
             Write-ActivityLog -Trigger $TriggerMode -Action "CONFIG" -Status "ERROR" -Details "UninitializedConfig=$cfgFile"
             return $null
         }
-        return (Start-QuickStartWizard)
+        return (Start-QuickStartWizard -ProfileName $resolvedProfile)
     }
 
     return (Ensure-ConfigDefaults $parsed)
@@ -2264,20 +3168,25 @@ function Start-BackupCli {
     param(
         [switch]$Quick,
         [switch]$DryRun,
-        [switch]$Scheduled
+        [switch]$Scheduled,
+        [string]$Profile = ""
     )
 
     $isDryRun = [bool]$DryRun -or [bool]$WhatIfPreference
     $WhatIfPreference = $false
     $triggerMode = if ($Scheduled) { "Scheduled" } elseif ($Quick) { "Quick" } elseif ($isDryRun) { "DryRun" } else { "Interactive" }
 
-    $config = Get-LoadedBackupConfig -Quick:($Quick -or $isDryRun) -TriggerMode $triggerMode
+    $explicitProfile = -not [string]::IsNullOrWhiteSpace($Profile)
+    $activeProfile = if ($explicitProfile) { $Profile.Trim() } else { Get-ActiveProfileName }
+    if ($activeProfile -ieq "default") { $activeProfile = "default" }
+
+    $config = Get-LoadedBackupConfig -Quick:($Quick -or $isDryRun) -TriggerMode $triggerMode -ProfileName $activeProfile -ExplicitProfile:$explicitProfile
     if (-not $config) {
         return
     }
 
     if ($Quick -or $isDryRun) {
-        Invoke-BackupExecution -Config $config -DryRun:$isDryRun -TriggerMode $triggerMode
+        Invoke-BackupExecution -Config $config -DryRun:$isDryRun -TriggerMode $triggerMode -ProfileName $activeProfile
         return
     }
 
@@ -2298,12 +3207,15 @@ function Start-BackupCli {
             "Toggle Zip Compression [$zipLabel]",
             "Configure Auto-Backup Schedule [$($schedStatus.Summary)]",
             "Restore from Existing Backup",
+            "Delete Backup Snapshot",
+            "Undo Last Restore",
+            "Switch Profile [$activeProfile]",
             "View Activity Log",
             "Re-scan Installed Tools",
             "Exit"
         )
 
-        $choice = Show-TuiMenu -Title "Backup-CLI - Terminal Environment Manager" -SubmenuIndices @(1, 6, 7, 8) -Options $menuOptions
+        $choice = Show-TuiMenu -Title "Backup-CLI - Terminal Environment Manager [$activeProfile]" -SubmenuIndices @(1, 6, 7, 8, 10, 11) -Options $menuOptions
         if ($choice -eq -1 -or $choice -eq ($menuOptions.Count - 1)) {
             Clear-SafeConsole
             break
@@ -2314,7 +3226,7 @@ function Start-BackupCli {
                 $previewLines = @(Get-BackupPreviewLines -Config $config)
                 $confirm = Show-TuiMenu -Title "Backup & Retention Preview" -Subtitle "Up/Down: Move | Enter: Confirm | Left/Esc/Q: Cancel" -InfoLines $previewLines -SubmenuIndices @() -Options @("Proceed with Backup", "Cancel")
                 if ($confirm -eq 0) {
-                    Invoke-BackupExecution -Config $config -TriggerMode "Interactive"
+                    Invoke-BackupExecution -Config $config -TriggerMode "Interactive" -ProfileName $activeProfile
                     Write-Host "`nPress any key to return to menu..."
                     [void](Read-SafeKey)
                 }
@@ -2337,11 +3249,11 @@ function Start-BackupCli {
                         if ($u.Kind -eq "Target") { $config.targets.($u.Name).enabled = $u.Enabled }
                         else { $config.exporters.($u.Name) = $u.Enabled }
                     }
-                    Save-BackupConfig $config
+                    Save-BackupConfig -Config $config -ProfileName $activeProfile
                 }
             }
             2 {
-                Add-CustomTargetInteractive -Config $config
+                Add-CustomTargetInteractive -Config $config -ProfileName $activeProfile
             }
             3 {
                 Clear-SafeConsole
@@ -2349,33 +3261,45 @@ function Start-BackupCli {
                 $newPath = Read-Host "Enter new backup destination path (leave blank to cancel)"
                 if (-not [string]::IsNullOrWhiteSpace($newPath)) {
                     $config.defaultDestination = Strip-SurroundingQuotes $newPath
-                    Save-BackupConfig $config
+                    Save-BackupConfig -Config $config -ProfileName $activeProfile
                     Write-Host "Updated destination to: $($config.defaultDestination)" -ForegroundColor Green
                     Start-Sleep -Seconds 1
                 }
             }
             4 {
-                Set-RetentionLimitInteractive -Config $config
+                Set-RetentionLimitInteractive -Config $config -ProfileName $activeProfile
             }
             5 {
                 $config.compressZip = -not [bool]$config.compressZip
-                Save-BackupConfig $config
+                Save-BackupConfig -Config $config -ProfileName $activeProfile
             }
             6 {
                 Show-ScheduleMenuInteractive
             }
             7 {
                 $destRoot = Resolve-ConfigPath $config.defaultDestination
-                Invoke-SelectiveRestoreInteractive -DestinationRoot $destRoot
+                Invoke-SelectiveRestoreInteractive -DestinationRoot $destRoot -ProfileName $activeProfile
             }
             8 {
-                Show-ActivityLogInteractive
+                $destRoot = Resolve-ConfigPath $config.defaultDestination
+                Show-SnapshotDeleteInteractive -DestinationRoot $destRoot -ProfileName $activeProfile
             }
             9 {
+                Show-RollbackInteractive -ProfileName $activeProfile
+            }
+            10 {
+                $activeProfile = Show-ProfileMenuInteractive -CurrentProfile $activeProfile -CurrentConfig $config
+                $reloaded = Get-LoadedBackupConfig -Quick -ProfileName $activeProfile -TriggerMode "Interactive"
+                if ($reloaded) { $config = $reloaded }
+            }
+            11 {
+                Show-ActivityLogInteractive
+            }
+            12 {
                 Clear-SafeConsole
                 Write-Host "Re-scanning installed terminal tools..." -ForegroundColor Yellow
                 $config = Scan-InstalledEnvironment -DefaultDestination $config.defaultDestination -ExistingConfig $config
-                Save-BackupConfig $config
+                Save-BackupConfig -Config $config -ProfileName $activeProfile
                 Write-Host "Scan complete. Press any key to continue..." -ForegroundColor Green
                 [void](Read-SafeKey)
             }
@@ -2386,5 +3310,7 @@ function Start-BackupCli {
 Set-Alias -Name backup-cli -Value Start-BackupCli
 Set-Alias -Name restore-cli -Value Restore-BackupCli
 Set-Alias -Name get-backup-log -Value Get-BackupCliLog
+Set-Alias -Name remove-backup -Value Remove-BackupSnapshot
+Set-Alias -Name undo-restore -Value Undo-LastRestore
 
-Export-ModuleMember -Function Start-BackupCli, Restore-BackupCli, Get-BackupCliLog -Alias backup-cli, restore-cli, get-backup-log
+Export-ModuleMember -Function Start-BackupCli, Restore-BackupCli, Get-BackupCliLog, Remove-BackupSnapshot, Undo-LastRestore -Alias backup-cli, restore-cli, get-backup-log, remove-backup, undo-restore

@@ -57,14 +57,18 @@ Describe "Backup-CLI Test Suite" {
         It "Exports standard Verb-Noun functions and short aliases with zero import warnings" {
             $exportedFuncs = @($script:Module.ExportedFunctions.Keys)
             $exportedAliases = @($script:Module.ExportedAliases.Keys)
-            Assert-Equal $exportedFuncs.Count 3
+            Assert-Equal $exportedFuncs.Count 5
             Assert-True ($exportedFuncs -contains "Start-BackupCli")
             Assert-True ($exportedFuncs -contains "Restore-BackupCli")
             Assert-True ($exportedFuncs -contains "Get-BackupCliLog")
-            Assert-Equal $exportedAliases.Count 3
+            Assert-True ($exportedFuncs -contains "Remove-BackupSnapshot")
+            Assert-True ($exportedFuncs -contains "Undo-LastRestore")
+            Assert-Equal $exportedAliases.Count 5
             Assert-True ($exportedAliases -contains "backup-cli")
             Assert-True ($exportedAliases -contains "restore-cli")
             Assert-True ($exportedAliases -contains "get-backup-log")
+            Assert-True ($exportedAliases -contains "remove-backup")
+            Assert-True ($exportedAliases -contains "undo-restore")
 
             $psi = New-Object System.Diagnostics.ProcessStartInfo
             $psi.FileName = $script:CurrentShellExe
@@ -1267,6 +1271,733 @@ Describe "Backup-CLI Test Suite" {
 
             Assert-True $pipRes.PipFailedLog
             Assert-True $pipRes.NotInManifest
+        }
+    }
+
+    Context "v0.2.0 Profiles, Safe Snapshot Deletion & Rollback" {
+        It "Creates, switches, renames, validates, and deletes profiles safely with -Profile isolation" {
+            $profStage = Join-Path $script:ScratchRoot "prof_stage"
+            New-Item -ItemType Directory -Force -Path $profStage | Out-Null
+            Copy-Item -LiteralPath (Join-Path $script:RepoRoot "BackupCLI.psm1") -Destination $profStage -Force
+            $profMod = Import-Module (Join-Path $profStage "BackupCLI.psm1") -Force -PassThru
+
+            $res = & $profMod {
+                param($scratch)
+                $defaultDest = Join-Path $scratch "prof_default_dest"
+                $workDest = Join-Path $scratch "prof_work_dest"
+                $workFile = Join-Path $scratch "work_only.txt"
+                New-Item -ItemType Directory -Force -Path $defaultDest | Out-Null
+                New-Item -ItemType Directory -Force -Path $workDest | Out-Null
+                [System.IO.File]::WriteAllText($workFile, "work-secret-v1", (New-Object System.Text.UTF8Encoding($false)))
+
+                $defaultCfg = [PSCustomObject]@{
+                    initialized        = $true
+                    activeProfile      = "default"
+                    defaultDestination = $defaultDest
+                    maxBackups         = 5
+                    compressZip        = $false
+                    targets            = [PSCustomObject]@{}
+                    exporters          = [PSCustomObject]@{
+                        WinGet = $false; Pip = $false; PowerShellModules = $false; Fonts = $false; UserEnvVars = $false
+                    }
+                }
+                Save-BackupConfig -Config $defaultCfg -ProfileName "default"
+
+                $initialActive = Get-ActiveProfileName
+
+                # Reject unsafe profile names
+                $badRejected = $false
+                try { New-BackupProfile -Name "../evil" | Out-Null } catch { $badRejected = $true }
+                $defDelRejected = $false
+                try { Remove-BackupProfile -Name "default" | Out-Null } catch { $defDelRejected = $true }
+
+                # Create 'work' profile with its own destination and target
+                $workCfg = [PSCustomObject]@{
+                    initialized        = $true
+                    defaultDestination = $workDest
+                    maxBackups         = 5
+                    compressZip        = $false
+                    targets            = [PSCustomObject]@{
+                        WorkFile = [PSCustomObject]@{ enabled = $true; type = "File"; source = $workFile }
+                    }
+                    exporters          = [PSCustomObject]@{
+                        WinGet = $false; Pip = $false; PowerShellModules = $false; Fonts = $false; UserEnvVars = $false
+                    }
+                }
+                New-BackupProfile -Name "work" -CloneFromConfig $workCfg | Out-Null
+                [void](Set-ActiveProfileName -ProfileName "work")
+                $activeAfterSwitch = Get-ActiveProfileName
+
+                # Rename active 'work' -> 'office'
+                [void](Rename-BackupProfile -OldName "work" -NewName "office")
+                $activeAfterRename = Get-ActiveProfileName
+
+                # Run backup-cli -Quick -Profile office, mutate file, then restore via -Profile office by snapshot leaf name
+                backup-cli -Quick -Profile office
+                $officeSnap = @(Get-BackupSnapshots -DestinationRoot $workDest)[0]
+                [System.IO.File]::WriteAllText($workFile, "dirty-work", (New-Object System.Text.UTF8Encoding($false)))
+                restore-cli $officeSnap.Name -Profile office
+                $restoredWorkText = [System.IO.File]::ReadAllText($workFile)
+
+                # Delete active 'office' profile -> must revert activeProfile to 'default'
+                $switchedBack = Remove-BackupProfile -Name "office"
+                $activeAfterDelete = Get-ActiveProfileName
+
+                [PSCustomObject]@{
+                    InitialActive       = $initialActive
+                    BadRejected         = $badRejected
+                    DefDelRejected      = $defDelRejected
+                    ActiveAfterSwitch   = $activeAfterSwitch
+                    ActiveAfterRename   = $activeAfterRename
+                    OfficeBackupCreated = ($null -ne $officeSnap)
+                    DefaultUntouched    = (@(Get-BackupSnapshots -DestinationRoot $defaultDest).Count -eq 0)
+                    WorkRestored        = ($restoredWorkText -eq "work-secret-v1")
+                    SwitchedBack        = $switchedBack
+                    ActiveAfterDelete   = $activeAfterDelete
+                }
+            } $script:ScratchRoot
+
+            Assert-Equal $res.InitialActive "default"
+            Assert-True $res.BadRejected
+            Assert-True $res.DefDelRejected
+            Assert-Equal $res.ActiveAfterSwitch "work"
+            Assert-Equal $res.ActiveAfterRename "office"
+            Assert-True $res.OfficeBackupCreated
+            Assert-True $res.DefaultUntouched
+            Assert-True $res.WorkRestored
+            Assert-True $res.SwitchedBack
+            Assert-Equal $res.ActiveAfterDelete "default"
+        }
+
+        It "Enforces strict safety checks, DryRun, ReadOnly cleanup, and DELETE audit logging in Remove-BackupSnapshot" {
+            $delStage = Join-Path $script:ScratchRoot "del_stage"
+            New-Item -ItemType Directory -Force -Path $delStage | Out-Null
+            Copy-Item -LiteralPath (Join-Path $script:RepoRoot "BackupCLI.psm1") -Destination $delStage -Force
+            $delMod = Import-Module (Join-Path $delStage "BackupCLI.psm1") -Force -PassThru
+
+            $res = & $delMod {
+                param($scratch)
+                $script:hostLog = @()
+                function Write-Host {
+                    param([object]$Object, $ForegroundColor, $BackgroundColor, [switch]$NoNewline)
+                    $script:hostLog += [string]$Object
+                }
+
+                $destRoot = Join-Path $scratch "del_dest"
+                $outsideDir = Join-Path $scratch "del_outside"
+                New-Item -ItemType Directory -Force -Path $destRoot | Out-Null
+                New-Item -ItemType Directory -Force -Path $outsideDir | Out-Null
+
+                $cfg = [PSCustomObject]@{
+                    initialized        = $true
+                    activeProfile      = "default"
+                    defaultDestination = $destRoot
+                    maxBackups         = 5
+                    compressZip        = $false
+                    targets            = [PSCustomObject]@{}
+                    exporters          = [PSCustomObject]@{
+                        WinGet = $false; Pip = $false; PowerShellModules = $false; Fonts = $false; UserEnvVars = $false
+                    }
+                }
+                Save-BackupConfig -Config $cfg -ProfileName "default"
+
+                $snapDir = Join-Path $destRoot "backup_20261215_140000"
+                $snapZip = Join-Path $destRoot "backup_20261215_140100.zip"
+                $nonSnapFile = Join-Path $destRoot "notes.txt"
+                $outsideSnap = Join-Path $outsideDir "backup_20261215_140200"
+                New-Item -ItemType Directory -Force -Path $snapDir | Out-Null
+                New-Item -ItemType Directory -Force -Path $outsideSnap | Out-Null
+                [System.IO.File]::WriteAllText($snapZip, "zipbytes", (New-Object System.Text.UTF8Encoding($false)))
+                [System.IO.File]::WriteAllText($nonSnapFile, "keep", (New-Object System.Text.UTF8Encoding($false)))
+                $roInner = Join-Path $snapDir "readonly.txt"
+                [System.IO.File]::WriteAllText($roInner, "ro", (New-Object System.Text.UTF8Encoding($false)))
+                Set-ItemProperty -LiteralPath $roInner -Name Attributes -Value ([System.IO.FileAttributes]::ReadOnly)
+
+                # Safety rejections: root itself, outside root, non-snapshot name, traversal name
+                $script:hostLog = @()
+                remove-backup -Path $destRoot -Force
+                $rootErr = ($script:hostLog -join "`n") -match "\[ERROR\].*destination root"
+
+                $script:hostLog = @()
+                remove-backup -Path $outsideSnap -Force
+                $outsideErr = ($script:hostLog -join "`n") -match "\[ERROR\].*outside"
+
+                $script:hostLog = @()
+                remove-backup -Path $nonSnapFile -Force
+                $patternErr = ($script:hostLog -join "`n") -match "\[ERROR\].*pattern"
+
+                $script:hostLog = @()
+                remove-backup -Name "..\del_outside\backup_20261215_140200" -Force
+                $travErr = ($script:hostLog -join "`n") -match "\[ERROR\].*unsafe"
+
+                # DryRun / WhatIf preserves snapshot and does not log DELETE
+                $script:hostLog = @()
+                remove-backup -Name "backup_20261215_140000" -DryRun
+                $dryOut = $script:hostLog -join "`n"
+                $dryKept = Test-Path -LiteralPath $snapDir
+
+                # Real deletion with -Force clears ReadOnly and writes DELETE audit log
+                remove-backup -Name "backup_20261215_140000" -Force
+                remove-backup -Path $snapZip -Force
+                $delLogs = @(get-backup-log -Last 10 -Filter DELETE)
+
+                [PSCustomObject]@{
+                    RootRejected    = $rootErr
+                    OutsideRejected = $outsideErr
+                    PatternRejected = $patternErr
+                    TravRejected    = $travErr
+                    DryRunPreview   = ($dryOut -match "\[DRY-RUN\]")
+                    DryRunKept      = $dryKept
+                    OutsideStillOk  = (Test-Path -LiteralPath $outsideSnap)
+                    NonSnapStillOk  = (Test-Path -LiteralPath $nonSnapFile)
+                    SnapDirDeleted  = (-not (Test-Path -LiteralPath $snapDir))
+                    SnapZipDeleted  = (-not (Test-Path -LiteralPath $snapZip))
+                    DeleteLogged    = ($delLogs.Count -eq 2)
+                }
+            } $script:ScratchRoot
+
+            Assert-True $res.RootRejected
+            Assert-True $res.OutsideRejected
+            Assert-True $res.PatternRejected
+            Assert-True $res.TravRejected
+            Assert-True $res.DryRunPreview
+            Assert-True $res.DryRunKept
+            Assert-True $res.OutsideStillOk
+            Assert-True $res.NonSnapStillOk
+            Assert-True $res.SnapDirDeleted
+            Assert-True $res.SnapZipDeleted
+            Assert-True $res.DeleteLogged
+        }
+
+        It "Records last-restore.json on restore and supports DryRun, safety checks, and rollback via Undo-LastRestore" {
+            $rbStage = Join-Path $script:ScratchRoot "rb_stage"
+            New-Item -ItemType Directory -Force -Path $rbStage | Out-Null
+            Copy-Item -LiteralPath (Join-Path $script:RepoRoot "BackupCLI.psm1") -Destination $rbStage -Force
+            $rbMod = Import-Module (Join-Path $rbStage "BackupCLI.psm1") -Force -PassThru
+
+            $res = & $rbMod {
+                param($scratch)
+                $script:hostLog = @()
+                function Write-Host {
+                    param([object]$Object, $ForegroundColor, $BackgroundColor, [switch]$NoNewline)
+                    $script:hostLog += [string]$Object
+                }
+
+                # Rollback without last-restore.json fails cleanly
+                undo-restore
+                $missingErr = ($script:hostLog -join "`n") -match "\[ERROR\].*No rollback metadata"
+
+                $srcRoot = Join-Path $scratch "rb_targets"
+                $destRoot = Join-Path $scratch "rb_dest"
+                New-Item -ItemType Directory -Force -Path $srcRoot | Out-Null
+                New-Item -ItemType Directory -Force -Path $destRoot | Out-Null
+
+                $fileTarget = Join-Path $srcRoot "cfg.txt"
+                $dirTarget = Join-Path $srcRoot "folder"
+                New-Item -ItemType Directory -Force -Path $dirTarget | Out-Null
+                [System.IO.File]::WriteAllText($fileTarget, "v1-from-backup", (New-Object System.Text.UTF8Encoding($false)))
+                [System.IO.File]::WriteAllText((Join-Path $dirTarget "item.txt"), "dir-v1", (New-Object System.Text.UTF8Encoding($false)))
+
+                $cfg = [PSCustomObject]@{
+                    initialized        = $true
+                    activeProfile      = "default"
+                    defaultDestination = $destRoot
+                    maxBackups         = 5
+                    compressZip        = $false
+                    targets            = [PSCustomObject]@{
+                        FileT = [PSCustomObject]@{ enabled = $true; type = "File"; source = $fileTarget }
+                        DirT  = [PSCustomObject]@{ enabled = $true; type = "Directory"; source = $dirTarget }
+                    }
+                    exporters          = [PSCustomObject]@{
+                        WinGet = $false; Pip = $false; PowerShellModules = $false; Fonts = $false; UserEnvVars = $false
+                    }
+                }
+                Invoke-BackupExecution -Config $cfg
+                $snap = @(Get-BackupSnapshots -DestinationRoot $destRoot)[0]
+
+                # Simulate newer user edits prior to restore
+                [System.IO.File]::WriteAllText($fileTarget, "v2-pre-restore", (New-Object System.Text.UTF8Encoding($false)))
+                [System.IO.File]::WriteAllText((Join-Path $dirTarget "item.txt"), "dir-v2", (New-Object System.Text.UTF8Encoding($false)))
+
+                restore-cli -BackupFolder $snap.FullName
+                $afterRestoreFile = [System.IO.File]::ReadAllText($fileTarget)
+                $lastRestoreExists = Test-Path -LiteralPath (Get-LastRestoreFilePath)
+
+                # DryRun preview must not modify files or delete last-restore.json
+                $script:hostLog = @()
+                undo-restore -DryRun
+                $dryLog = $script:hostLog -join "`n"
+                $stillRestored = ([System.IO.File]::ReadAllText($fileTarget) -eq "v1-from-backup")
+
+                # Execute real rollback
+                $script:hostLog = @()
+                undo-restore
+                $rolledFile = [System.IO.File]::ReadAllText($fileTarget)
+                $rolledDirFile = [System.IO.File]::ReadAllText((Join-Path $dirTarget "item.txt"))
+                $lastRestoreConsumed = (-not (Test-Path -LiteralPath (Get-LastRestoreFilePath)))
+                $rbLogs = @(get-backup-log -Last 5 -Filter ROLLBACK)
+
+                # Unsafe OriginalPath in last-restore.json must be blocked
+                $unsafeMeta = [ordered]@{
+                    restoredAt = (Get-Date).ToString("o")
+                    source     = "evil"
+                    entries    = @(
+                        [ordered]@{ TargetName = "RootDrive"; OriginalPath = "C:\"; BakPath = $fileTarget; Type = "File" }
+                    )
+                }
+                Write-Utf8Text -Path (Get-LastRestoreFilePath) -Content (ConvertTo-Json -InputObject $unsafeMeta -Depth 4)
+                $script:hostLog = @()
+                undo-restore
+                $unsafeBlocked = ($script:hostLog -join "`n") -match "\[ERROR\].*Blocked rollback"
+                Remove-Item -LiteralPath (Get-LastRestoreFilePath) -Force -ErrorAction SilentlyContinue
+
+                [PSCustomObject]@{
+                    MissingHandled      = $missingErr
+                    RestoredToV1        = ($afterRestoreFile -eq "v1-from-backup")
+                    LastRestoreRecorded = $lastRestoreExists
+                    DryRunPreviewed     = ($dryLog -match "\[DRY-RUN\]" -and $dryLog -match "\[WILL ROLLBACK\]")
+                    DryRunNoChange      = $stillRestored
+                    RolledBackFile      = ($rolledFile -eq "v2-pre-restore")
+                    RolledBackDir       = ($rolledDirFile -eq "dir-v2")
+                    LastRestoreConsumed = $lastRestoreConsumed
+                    RollbackLogged      = ($rbLogs.Count -eq 1)
+                    UnsafeBlocked       = $unsafeBlocked
+                }
+            } $script:ScratchRoot
+
+            Assert-True $res.MissingHandled
+            Assert-True $res.RestoredToV1
+            Assert-True $res.LastRestoreRecorded
+            Assert-True $res.DryRunPreviewed
+            Assert-True $res.DryRunNoChange
+            Assert-True $res.RolledBackFile
+            Assert-True $res.RolledBackDir
+            Assert-True $res.LastRestoreConsumed
+            Assert-True $res.RollbackLogged
+            Assert-True $res.UnsafeBlocked
+        }
+    }
+
+    Context "Security, Rollback Safety, Profile Naming & Cross-Version Hardening" {
+        It "Blocks ReparsePoint junctions in Clear-FileAttributesSafe, Remove-BackupSnapshot, Invoke-BackupRetention, and Undo-LastRestore" {
+            $rpStage = Join-Path $script:ScratchRoot "rp_stage"
+            New-Item -ItemType Directory -Force -Path $rpStage | Out-Null
+            Copy-Item -LiteralPath (Join-Path $script:RepoRoot "BackupCLI.psm1") -Destination $rpStage -Force
+            $rpMod = Import-Module (Join-Path $rpStage "BackupCLI.psm1") -Force -PassThru
+
+            $res = & $rpMod {
+                param($scratch)
+                $script:hostLog = @()
+                function Write-Host {
+                    param([object]$Object, $ForegroundColor, $BackgroundColor, [switch]$NoNewline)
+                    $script:hostLog += [string]$Object
+                }
+
+                $destRoot = Join-Path $scratch "rp_dest"
+                $canaryDir = Join-Path $scratch "rp_canary"
+                $origTarget = Join-Path $scratch "rp_orig"
+                New-Item -ItemType Directory -Force -Path $destRoot | Out-Null
+                New-Item -ItemType Directory -Force -Path $canaryDir | Out-Null
+                New-Item -ItemType Directory -Force -Path $origTarget | Out-Null
+
+                $canaryFile = Join-Path $canaryDir "sentinel.txt"
+                [System.IO.File]::WriteAllText($canaryFile, "keep-me", (New-Object System.Text.UTF8Encoding($false)))
+                $ci = Get-Item -LiteralPath $canaryFile -Force
+                $ci.Attributes = $ci.Attributes -bor [System.IO.FileAttributes]::ReadOnly
+
+                $snapOldJunc = Join-Path $destRoot "backup_20261215_100000"
+                $snapNewClean = Join-Path $destRoot "backup_20261215_110000"
+                $snapToDelete = Join-Path $destRoot "backup_20261215_120000"
+                New-Item -ItemType Directory -Force -Path $snapOldJunc | Out-Null
+                New-Item -ItemType Directory -Force -Path $snapNewClean | Out-Null
+                New-Item -ItemType Directory -Force -Path $snapToDelete | Out-Null
+
+                $junc1 = Join-Path $snapOldJunc "link_out"
+                $junc2 = Join-Path $snapToDelete "link_out"
+                $bakWithJunc = Join-Path $scratch "rp_orig.bak_20261215120000"
+                New-Item -ItemType Directory -Force -Path $bakWithJunc | Out-Null
+                $junc3 = Join-Path $bakWithJunc "link_out"
+
+                $realJuncCreated = $false
+                try {
+                    try {
+                        $null = New-Item -ItemType Junction -Path $junc1 -Value $canaryDir -ErrorAction Stop
+                        $null = New-Item -ItemType Junction -Path $junc2 -Value $canaryDir -ErrorAction Stop
+                        $null = New-Item -ItemType Junction -Path $junc3 -Value $canaryDir -ErrorAction Stop
+                        $realJuncCreated = $true
+                    } catch {
+                        # Fallback for restricted sandboxes that disallow FSCTL_SET_REPARSE_POINT:
+                        # create regular dirs named link_out + sentinel and expose ReparsePoint via Get-Item/Get-ChildItem wrappers
+                        New-Item -ItemType Directory -Force -Path $junc1 | Out-Null
+                        New-Item -ItemType Directory -Force -Path $junc2 | Out-Null
+                        New-Item -ItemType Directory -Force -Path $junc3 | Out-Null
+                        $subCanary = Join-Path $junc2 "sentinel.txt"
+                        [System.IO.File]::WriteAllText($subCanary, "keep-me", (New-Object System.Text.UTF8Encoding($false)))
+                        $sci = Microsoft.PowerShell.Management\Get-Item -LiteralPath $subCanary -Force
+                        $sci.Attributes = $sci.Attributes -bor [System.IO.FileAttributes]::ReadOnly
+
+                        function Get-Item {
+                            param([string]$LiteralPath, [string]$Path, [switch]$Force, $ErrorAction)
+                            $resItem = Microsoft.PowerShell.Management\Get-Item @PSBoundParameters
+                            if ($resItem -and $resItem.Name -eq "link_out") {
+                                return [PSCustomObject]@{
+                                    FullName      = $resItem.FullName
+                                    Name          = $resItem.Name
+                                    PSIsContainer = $true
+                                    Attributes    = ($resItem.Attributes -bor [System.IO.FileAttributes]::ReparsePoint)
+                                }
+                            }
+                            return $resItem
+                        }
+                        function Get-ChildItem {
+                            param([string]$LiteralPath, [string]$Path, [switch]$Force, [switch]$Recurse, [switch]$Directory, [switch]$File, [string]$Filter, $ErrorAction)
+                            $items = @(Microsoft.PowerShell.Management\Get-ChildItem @PSBoundParameters)
+                            $wrapped = @()
+                            foreach ($it in $items) {
+                                if ($it.Name -eq "link_out") {
+                                    $wrapped += [PSCustomObject]@{
+                                        FullName      = $it.FullName
+                                        Name          = $it.Name
+                                        PSIsContainer = $true
+                                        Attributes    = ($it.Attributes -bor [System.IO.FileAttributes]::ReparsePoint)
+                                    }
+                                } else {
+                                    $wrapped += $it
+                                }
+                            }
+                            return $wrapped
+                        }
+                    }
+
+                    $targetCanaryToCheck = if ($realJuncCreated) { $canaryFile } else { Join-Path $junc2 "sentinel.txt" }
+
+                    # 1. Clear-FileAttributesSafe must NOT clear ReadOnly inside junction target
+                    Clear-FileAttributesSafe -TargetPath $snapToDelete
+                    $stillReadOnly = (((Microsoft.PowerShell.Management\Get-Item -LiteralPath $targetCanaryToCheck -Force).Attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0)
+
+                    # 2. Remove-BackupSnapshot must block deleting snapshot containing ReparsePoint
+                    $cfg = Ensure-ConfigDefaults ([PSCustomObject]@{
+                        initialized        = $true
+                        activeProfile      = "default"
+                        defaultDestination = $destRoot
+                        maxBackups         = 1
+                        compressZip        = $false
+                        targets            = [PSCustomObject]@{}
+                        exporters          = [PSCustomObject]@{ WinGet = $false; Pip = $false; PowerShellModules = $false; Fonts = $false; UserEnvVars = $false }
+                    })
+                    Save-BackupConfig -Config $cfg -ProfileName "default"
+
+                    $script:hostLog = @()
+                    remove-backup -Path $snapToDelete -Force
+                    $delOut = $script:hostLog -join "`n"
+                    $delBlocked = $delOut -match "\[ERROR\].*ReparsePoint"
+
+                    # 3. Invoke-BackupRetention must skip snapshot containing ReparsePoint
+                    $script:hostLog = @()
+                    Invoke-BackupRetention -DestinationRoot $destRoot -MaxBackups 1 -ProfileName "default"
+                    $retSkipped = Test-Path -LiteralPath $snapOldJunc
+
+                    # 4. Undo-LastRestore must block rollback when BakPath contains ReparsePoint
+                    $lrMeta = [ordered]@{
+                        restoredAt = (Get-Date).ToString("o")
+                        profile    = "default"
+                        source     = "test"
+                        entries    = @(
+                            [ordered]@{ TargetName = "RpDir"; OriginalPath = $origTarget; BakPath = $bakWithJunc; Type = "Directory" }
+                        )
+                    }
+                    Write-Utf8Text -Path (Get-LastRestoreFilePath) -Content (ConvertTo-Json -InputObject $lrMeta -Depth 4)
+                    $script:hostLog = @()
+                    undo-restore
+                    $rbBlocked = ($script:hostLog -join "`n") -match "\[ERROR\].*ReparsePoint"
+                    Remove-Item -LiteralPath (Get-LastRestoreFilePath) -Force -ErrorAction SilentlyContinue
+
+                    [PSCustomObject]@{
+                        DetectedReparse = (Test-ContainsReparsePoint -RootPath $snapToDelete)
+                        StillReadOnly   = $stillReadOnly
+                        CanaryIntact    = ((Test-Path -LiteralPath $targetCanaryToCheck) -and ([System.IO.File]::ReadAllText($targetCanaryToCheck) -eq "keep-me"))
+                        DeleteBlocked   = ($delBlocked -and (Test-Path -LiteralPath $snapToDelete))
+                        RetentionSafe   = $retSkipped
+                        RollbackBlocked = $rbBlocked
+                    }
+                } finally {
+                    Remove-Item Function:\Get-Item -ErrorAction SilentlyContinue
+                    Remove-Item Function:\Get-ChildItem -ErrorAction SilentlyContinue
+                    if ($realJuncCreated) {
+                        foreach ($jp in @($junc1, $junc2, $junc3)) {
+                            if (Test-Path -LiteralPath $jp) { $null = cmd /c "rmdir `"$jp`"" }
+                        }
+                    }
+                    foreach ($cf in @($canaryFile, (Join-Path $junc2 "sentinel.txt"))) {
+                        if (Test-Path -LiteralPath $cf) {
+                            try { (Microsoft.PowerShell.Management\Get-Item -LiteralPath $cf -Force).Attributes = [System.IO.FileAttributes]::Normal } catch {}
+                        }
+                    }
+                }
+            } $script:ScratchRoot
+
+            Assert-True $res.DetectedReparse
+            Assert-True $res.StillReadOnly
+            Assert-True $res.CanaryIntact
+            Assert-True $res.DeleteBlocked
+            Assert-True $res.RetentionSafe
+            Assert-True $res.RollbackBlocked
+        }
+
+        It "Enforces BakPath validation, recovers OriginalPath on mid-way rollback failure, and cleans stale last-restore.json" {
+            $rbHardStage = Join-Path $script:ScratchRoot "rbhard_stage"
+            New-Item -ItemType Directory -Force -Path $rbHardStage | Out-Null
+            Copy-Item -LiteralPath (Join-Path $script:RepoRoot "BackupCLI.psm1") -Destination $rbHardStage -Force
+            $rbHardMod = Import-Module (Join-Path $rbHardStage "BackupCLI.psm1") -Force -PassThru
+
+            $res = & $rbHardMod {
+                param($scratch)
+                $script:hostLog = @()
+                function Write-Host {
+                    param([object]$Object, $ForegroundColor, $BackgroundColor, [switch]$NoNewline)
+                    $script:hostLog += [string]$Object
+                }
+
+                $srcRoot = Join-Path $scratch "rbhard_src"
+                $destRoot = Join-Path $scratch "rbhard_dest"
+                $otherDir = Join-Path $scratch "rbhard_other"
+                New-Item -ItemType Directory -Force -Path $srcRoot | Out-Null
+                New-Item -ItemType Directory -Force -Path $destRoot | Out-Null
+                New-Item -ItemType Directory -Force -Path $otherDir | Out-Null
+
+                $dirTarget = Join-Path $srcRoot "mydir"
+                New-Item -ItemType Directory -Force -Path $dirTarget | Out-Null
+                $dirFile = Join-Path $dirTarget "data.txt"
+                [System.IO.File]::WriteAllText($dirFile, "v1-snap", (New-Object System.Text.UTF8Encoding($false)))
+
+                $forgedWrongName = Join-Path $srcRoot "forged_file.txt"
+                $forgedWrongParent = Join-Path $otherDir "mydir.bak_20261215120000"
+                [System.IO.File]::WriteAllText($forgedWrongName, "bad", (New-Object System.Text.UTF8Encoding($false)))
+                [System.IO.File]::WriteAllText($forgedWrongParent, "bad", (New-Object System.Text.UTF8Encoding($false)))
+
+                # 1. Reject forged/mismatched BakPath
+                $badMeta = [ordered]@{
+                    restoredAt = (Get-Date).ToString("o")
+                    source     = "forged"
+                    entries    = @(
+                        [ordered]@{ TargetName = "BadName"; OriginalPath = $dirTarget; BakPath = $forgedWrongName; Type = "Directory" },
+                        [ordered]@{ TargetName = "BadParent"; OriginalPath = $dirTarget; BakPath = $forgedWrongParent; Type = "Directory" }
+                    )
+                }
+                Write-Utf8Text -Path (Get-LastRestoreFilePath) -Content (ConvertTo-Json -InputObject $badMeta -Depth 4)
+                $script:hostLog = @()
+                undo-restore
+                $forgedOut = $script:hostLog -join "`n"
+                $forgedRejected = ($forgedOut -match "BadName") -and ($forgedOut -match "BadParent") -and ($forgedOut -match "does not match expected")
+                Remove-Item -LiteralPath (Get-LastRestoreFilePath) -Force -ErrorAction SilentlyContinue
+
+                # 2. Backup v1, overwrite to v2, restore (creates .bak_*), then inject Copy-Item failure mid-way
+                $cfg = [PSCustomObject]@{
+                    initialized        = $true
+                    activeProfile      = "default"
+                    defaultDestination = $destRoot
+                    maxBackups         = 5
+                    compressZip        = $false
+                    targets            = [PSCustomObject]@{
+                        DirT = [PSCustomObject]@{ enabled = $true; type = "Directory"; source = $dirTarget }
+                    }
+                    exporters          = [PSCustomObject]@{ WinGet = $false; Pip = $false; PowerShellModules = $false; Fonts = $false; UserEnvVars = $false }
+                }
+                Invoke-BackupExecution -Config $cfg
+                $snap = @(Get-BackupSnapshots -DestinationRoot $destRoot)[0]
+
+                [System.IO.File]::WriteAllText($dirFile, "v2-live", (New-Object System.Text.UTF8Encoding($false)))
+                restore-cli -BackupFolder $snap.FullName
+                $lrObj = Read-Utf8Text -Path (Get-LastRestoreFilePath) | ConvertFrom-Json
+                $bakDirPath = [string]$lrObj.entries[0].BakPath
+
+                # Override Copy-Item inside module scope to fail ONLY when restoring children from $bakDirPath -> $dirTarget
+                $script:failBakPath = $bakDirPath
+                $script:failDestPath = $dirTarget
+                function Copy-Item {
+                    param([string]$LiteralPath, [string]$Path, [string]$Destination, [switch]$Recurse, [switch]$Force, $ErrorAction)
+                    $srcToCheck = if ($LiteralPath) { $LiteralPath } else { $Path }
+                    if ($srcToCheck -and $srcToCheck.StartsWith($script:failBakPath, [System.StringComparison]::OrdinalIgnoreCase) -and $Destination -eq $script:failDestPath) {
+                        throw "Simulated mid-way I/O failure"
+                    }
+                    Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters
+                }
+
+                $script:hostLog = @()
+                undo-restore
+                $midWayOut = $script:hostLog -join "`n"
+                Remove-Item Function:\Copy-Item -ErrorAction SilentlyContinue
+
+                $recoveredOk = (Test-Path -LiteralPath $dirFile) -and ([System.IO.File]::ReadAllText($dirFile) -eq "v1-snap")
+                $lastRestoreKeptOnFail = Test-Path -LiteralPath (Get-LastRestoreFilePath)
+
+                # Clean real rollback afterwards restores pre-restore v2-live
+                undo-restore
+                $finalRolledBackV2 = (Test-Path -LiteralPath $dirFile) -and ([System.IO.File]::ReadAllText($dirFile) -eq "v2-live")
+
+                # 3. Subsequent real restore creating 0 .bak_* must clear stale last-restore.json
+                $staleMeta = [ordered]@{
+                    restoredAt = (Get-Date).ToString("o")
+                    source     = "stale"
+                    entries    = @(
+                        [ordered]@{ TargetName = "Stale"; OriginalPath = $dirTarget; BakPath = "$dirTarget.bak_20261215010101"; Type = "Directory" }
+                    )
+                }
+                Write-Utf8Text -Path (Get-LastRestoreFilePath) -Content (ConvertTo-Json -InputObject $staleMeta -Depth 4)
+                Remove-Item -LiteralPath $dirTarget -Recurse -Force
+                restore-cli -BackupFolder $snap.FullName
+                $staleCleaned = (-not (Test-Path -LiteralPath (Get-LastRestoreFilePath)))
+
+                [PSCustomObject]@{
+                    ForgedRejected      = $forgedRejected
+                    RecoveryReported    = ($midWayOut -match "Original path was recovered from")
+                    RecoveredLiveData   = ($recoveredOk -and $finalRolledBackV2)
+                    LastRestoreKept     = $lastRestoreKeptOnFail
+                    StaleMetaCleaned    = $staleCleaned
+                }
+            } $script:ScratchRoot
+
+            Assert-True $res.ForgedRejected
+            Assert-True $res.RecoveryReported
+            Assert-True $res.RecoveredLiveData
+            Assert-True $res.LastRestoreKept
+            Assert-True $res.StaleMetaCleaned
+        }
+
+        It "Rejects Windows reserved device profile names and supports case-only profile rename" {
+            $profHardStage = Join-Path $script:ScratchRoot "profhard_stage"
+            New-Item -ItemType Directory -Force -Path $profHardStage | Out-Null
+            Copy-Item -LiteralPath (Join-Path $script:RepoRoot "BackupCLI.psm1") -Destination $profHardStage -Force
+            $profHardMod = Import-Module (Join-Path $profHardStage "BackupCLI.psm1") -Force -PassThru
+
+            $res = & $profHardMod {
+                param($scratch)
+                $nullBad = Test-SafeProfileName "NUL"
+                $conBad = Test-SafeProfileName "con"
+                $comBad = Test-SafeProfileName "COM1"
+                $lptBad = Test-SafeProfileName "lpt9"
+                $dotBad = Test-SafeProfileName "bad.name"
+
+                $baseWorkCfg = [PSCustomObject]@{
+                    initialized        = $true
+                    defaultDestination = (Join-Path $scratch "pdest")
+                    maxBackups         = 5
+                    compressZip        = $false
+                    targets            = [PSCustomObject]@{}
+                    exporters          = [PSCustomObject]@{ WinGet = $false; Pip = $false; PowerShellModules = $false; Fonts = $false; UserEnvVars = $false }
+                }
+
+                $reservedThrew = $false
+                try {
+                    [void](New-BackupProfile -Name "CON" -CloneFromConfig $baseWorkCfg)
+                } catch {
+                    $reservedThrew = $true
+                }
+
+                [void](New-BackupProfile -Name "work" -CloneFromConfig $baseWorkCfg)
+                [void](Set-ActiveProfileName -ProfileName "work")
+                $renamed = Rename-BackupProfile -OldName "work" -NewName "Work"
+
+                $fileEntry = Get-ChildItem -LiteralPath (Get-ProfilesDirectory) -Filter "*.json" | Where-Object { $_.Name -ieq "Work.json" } | Select-Object -First 1
+                $exactCaseOnDisk = ($null -ne $fileEntry) -and ($fileEntry.Name -ceq "Work.json")
+                $activeUpdated = ((Get-ActiveProfileName) -ceq "Work")
+
+                [PSCustomObject]@{
+                    ReservedFalse   = (-not $nullBad -and -not $conBad -and -not $comBad -and -not $lptBad -and -not $dotBad)
+                    ReservedThrew   = $reservedThrew
+                    RenamedName     = $renamed
+                    ExactCaseOnDisk = $exactCaseOnDisk
+                    ActiveUpdated   = $activeUpdated
+                }
+            } $script:ScratchRoot
+
+            Assert-True $res.ReservedFalse
+            Assert-True $res.ReservedThrew
+            Assert-Equal $res.RenamedName "Work"
+            Assert-True $res.ExactCaseOnDisk
+            Assert-True $res.ActiveUpdated
+        }
+
+        It "Formats DateTime/DateTimeOffset metadata consistently and logs Profile=<name> across BACKUP, RETENTION, RESTORE, ROLLBACK, DELETE" {
+            $auditStage = Join-Path $script:ScratchRoot "audit_stage"
+            New-Item -ItemType Directory -Force -Path $auditStage | Out-Null
+            Copy-Item -LiteralPath (Join-Path $script:RepoRoot "BackupCLI.psm1") -Destination $auditStage -Force
+            $auditMod = Import-Module (Join-Path $auditStage "BackupCLI.psm1") -Force -PassThru
+
+            $res = & $auditMod {
+                param($scratch)
+                function Write-Host { param([object]$Object, $ForegroundColor, $BackgroundColor, [switch]$NoNewline) }
+
+                # 1. Cross-version DateTime (PS 7+ ConvertFrom-Json) and InvariantCulture formatting
+                $localDt = New-Object System.DateTime(2026, 12, 25, 14, 5, 0, [System.DateTimeKind]::Local)
+                $utcDt = New-Object System.DateTime(2026, 12, 25, 14, 5, 0, [System.DateTimeKind]::Utc)
+                $dto = [datetimeoffset]::Parse("2026-12-25T14:05:00+00:00", [System.Globalization.CultureInfo]::InvariantCulture)
+                $fmtLocal = Format-MetadataTimestamp -Value $localDt -OutputFormat "yyyy-MM-dd HH:mm"
+                $fmtUtc = Format-MetadataTimestamp -Value $utcDt -OutputFormat "yyyy-MM-dd HH:mm"
+                $fmtDto = Format-MetadataTimestamp -Value $dto -OutputFormat "yyyy-MM-dd HH:mm"
+                $fmtIso = Format-MetadataTimestamp -Value "2026-12-25T14:05:00" -OutputFormat "yyyy-MM-dd HH:mm"
+                $fmtUs = Format-MetadataTimestamp -Value "12/25/2026 14:05:00" -OutputFormat "yyyy-MM-dd HH:mm"
+                $expectedUtcLocal = $utcDt.ToLocalTime().ToString("yyyy-MM-dd HH:mm", [System.Globalization.CultureInfo]::InvariantCulture)
+
+                # 2. Full lifecycle under custom profile 'DevWork'
+                $destRoot = Join-Path $scratch "audit_dest"
+                $srcFile = Join-Path $scratch "audit_src.txt"
+                New-Item -ItemType Directory -Force -Path $destRoot | Out-Null
+                [System.IO.File]::WriteAllText($srcFile, "v1", (New-Object System.Text.UTF8Encoding($false)))
+
+                $baseDevCfg = [PSCustomObject]@{
+                    initialized        = $true
+                    defaultDestination = $destRoot
+                    maxBackups         = 1
+                    compressZip        = $false
+                    targets            = [PSCustomObject]@{
+                        AuditFile = [PSCustomObject]@{ enabled = $true; type = "File"; source = $srcFile }
+                    }
+                    exporters          = [PSCustomObject]@{ WinGet = $false; Pip = $false; PowerShellModules = $false; Fonts = $false; UserEnvVars = $false }
+                }
+                [void](New-BackupProfile -Name "DevWork" -CloneFromConfig $baseDevCfg)
+
+                backup-cli -Quick -Profile "DevWork"
+                Start-Sleep -Milliseconds 1100
+                backup-cli -Quick -Profile "DevWork"
+
+                $snap = @(Get-BackupSnapshots -DestinationRoot $destRoot)[0]
+                [System.IO.File]::WriteAllText($srcFile, "v2", (New-Object System.Text.UTF8Encoding($false)))
+                restore-cli -BackupFolder $snap.FullName -Profile "DevWork"
+                undo-restore -Profile "DevWork"
+                remove-backup -Name $snap.Name -Profile "DevWork" -Force
+
+                $logs = @(get-backup-log -Last 30)
+                $hasBackup = @($logs | Where-Object { $_ -match "\[BACKUP\]" -and $_ -match "Profile=DevWork\b" }).Count -ge 1
+                $hasRetention = @($logs | Where-Object { $_ -match "\[RETENTION\]" -and $_ -match "Profile=DevWork\b" }).Count -ge 1
+                $hasRestore = @($logs | Where-Object { $_ -match "\[RESTORE\]" -and $_ -match "Profile=DevWork\b" }).Count -ge 1
+                $hasRollback = @($logs | Where-Object { $_ -match "\[ROLLBACK\]" -and $_ -match "Profile=DevWork\b" }).Count -ge 1
+                $hasDelete = @($logs | Where-Object { $_ -match "\[DELETE\]" -and $_ -match "Profile=DevWork\b" }).Count -ge 1
+
+                [PSCustomObject]@{
+                    FmtLocalOk   = ($fmtLocal -eq "2026-12-25 14:05")
+                    FmtUtcOk     = ($fmtUtc -eq $expectedUtcLocal)
+                    FmtDtoOk     = ($fmtDto -eq $expectedUtcLocal)
+                    FmtIsoOk     = ($fmtIso -eq "2026-12-25 14:05")
+                    FmtUsOk      = ($fmtUs -eq "2026-12-25 14:05")
+                    HasBackup    = $hasBackup
+                    HasRetention = $hasRetention
+                    HasRestore   = $hasRestore
+                    HasRollback  = $hasRollback
+                    HasDelete    = $hasDelete
+                }
+            } $script:ScratchRoot
+
+            Assert-True $res.FmtLocalOk
+            Assert-True $res.FmtUtcOk
+            Assert-True $res.FmtDtoOk
+            Assert-True $res.FmtIsoOk
+            Assert-True $res.FmtUsOk
+            Assert-True $res.HasBackup
+            Assert-True $res.HasRetention
+            Assert-True $res.HasRestore
+            Assert-True $res.HasRollback
+            Assert-True $res.HasDelete
         }
     }
 }

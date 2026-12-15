@@ -1,4 +1,4 @@
-﻿# Install Backup-CLI module into the current user's PowerShell $PROFILE
+# Install Backup-CLI module into the current user's PowerShell $PROFILE
 $ErrorActionPreference = "Stop"
 $modulePath = Join-Path $PSScriptRoot "BackupCLI.psm1"
 
