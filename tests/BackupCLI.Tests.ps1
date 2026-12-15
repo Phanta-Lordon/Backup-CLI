@@ -245,12 +245,19 @@ Describe "Backup-CLI Test Suite" {
 
                 # Force empty module list [] to verify PS 5.1/7 empty array safety
                 Write-Utf8Text -Path (Join-Path $snap.FullName "exports\powershell_modules.json") -Content "[]"
-                Remove-Item -LiteralPath (Join-Path $fakeFonts "*") -Force
+                Get-ChildItem -LiteralPath $fakeFonts -File | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
 
-                $script:regCalls = @()
+                $regCalls = New-Object "System.Collections.Generic.List[string]"
+                function New-Item {
+                    [CmdletBinding()]
+                    param($Path, $ItemType, [switch]$Force)
+                    if ($Path -like "HKCU:*") { return }
+                    Microsoft.PowerShell.Management\New-Item @PSBoundParameters
+                }
                 function New-ItemProperty {
+                    [CmdletBinding()]
                     param($Path, $Name, $Value, $PropertyType, [switch]$Force)
-                    $script:regCalls += "$Name|$Value"
+                    $regCalls.Add("$Name|$Value")
                 }
 
                 restore-cli -BackupFolder $snap.FullName
@@ -262,12 +269,16 @@ Describe "Backup-CLI Test Suite" {
                 $replaced = [regex]::Replace($sampleVal, [regex]::Escape($oldHome), { param($m) $HOME }, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
 
                 [PSCustomObject]@{
-                    HasTTF       = ($script:regCalls -contains "HackNerd (TrueType)|$fakeFonts\HackNerd.ttf")
-                    HasOTF       = ($script:regCalls -contains "FiraCode (OpenType)|$fakeFonts\FiraCode.otf")
+                    TtfRestored  = (Test-Path -LiteralPath (Join-Path $fakeFonts "HackNerd.ttf"))
+                    OtfRestored  = (Test-Path -LiteralPath (Join-Path $fakeFonts "FiraCode.otf"))
+                    HasTTF       = ($regCalls -contains "HackNerd (TrueType)|$fakeFonts\HackNerd.ttf")
+                    HasOTF       = ($regCalls -contains "FiraCode (OpenType)|$fakeFonts\FiraCode.otf")
                     HomeReplaced = ($replaced -eq "$HOME\bin;D:\Tools")
                 }
             } $script:ScratchRoot
 
+            Assert-True $res.TtfRestored
+            Assert-True $res.OtfRestored
             Assert-True $res.HasTTF
             Assert-True $res.HasOTF
             Assert-True $res.HomeReplaced
