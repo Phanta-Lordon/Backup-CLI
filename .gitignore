@@ -1,0 +1,8 @@
+﻿backup.config.json
+user_env_vars.json
+*.bak*
+*.log
+backup-cli.log
+backup_*/
+backup_*.zip
+TestResults*.xml

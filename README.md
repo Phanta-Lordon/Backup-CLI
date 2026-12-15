@@ -1,0 +1,91 @@
+﻿# Backup-CLI
+
+A lightweight, zero-dependency PowerShell **Terminal UI (TUI)** tool to back up and restore your Windows terminal environment.
+
+## Features
+- **Quick Start & Auto-Discovery**: On first launch, Backup-CLI guides you to set a default backup folder and automatically scans your machine for installed terminal tools.
+- **Interactive TUI**: Navigate menus, toggle backup targets, add custom files or folders via **Add Custom Target**, change destinations, configure retention/compression, inspect activity logs, and manage scheduled backups using only your keyboard.
+- **Pre-Execution Preview & Dry-Run**: Displays an impact preview before running a backup (including old snapshots that Retention will delete) or restore (including target paths and `.bak_*` backup copies), with `-DryRun` / `-WhatIf` support on the CLI.
+- **Activity & Audit Logging**: Records backup snapshots, Retention deletions, restore actions (with `.bak_*` paths), schedule changes, and `-Quick` / Scheduled runs in `backup-cli.log` (excluded by `.gitignore`), viewable via `View Activity Log` or `get-backup-log`.
+- **Snapshot Metadata & Size Inspector**: The restore list displays each snapshot's total size (KB / MB), item count, creation timestamp, and source host, inspecting `.zip` archives directly from memory without extracting them to disk until selected.
+- **Selective Restore & Preview**: Selecting a snapshot folder or `.zip` archive in the TUI displays its metadata and manifest items so you can check/uncheck specific Targets or Exporters before restoring.
+- **Scheduled Auto-Backup**: Configure Daily or Weekly silent background backups (`backup-cli -Quick -Scheduled` with `-WindowStyle Hidden`) via Windows Task Scheduler directly from the TUI (no Administrator privileges required).
+- **Automatic Retention (`maxBackups`)**: Keeps the newest `maxBackups` snapshots (default `5`; set `0` for unlimited) and automatically removes older `backup_*` folders and `backup_*.zip` archives after each backup.
+- **Optional Zip Packaging (`compressZip`)**: Toggle `.zip` archive creation right from the TUI (preserving dotfiles and empty directories) and restore directly from `.zip` snapshots via the TUI or `restore-cli` (with Zip Slip path validation).
+- **Modular & Safe**: Back up only what you need. `UserEnvVars` is disabled by default to prevent leaking API keys or tokens, and restoring automatically creates `.bak_<timestamp>` copies before overwriting existing configs.
+- **Zero Dependencies**: Pure PowerShell module compatible with Windows PowerShell 5.1 and PowerShell 7+.
+
+## Demo
+<!-- Add a TUI screenshot or GIF here before publishing, e.g.:
+![Backup-CLI TUI Demo](docs/demo.gif)
+-->
+
+## Auto-Detected Tools & Exporters
+- **Configs**: Windows Terminal, PowerShell (`$PROFILE`), Yazi, Git (`.gitconfig`), SSH (`config`), WSL (`.wslconfig`), Neovim, Starship, Oh My Posh, WezTerm, Alacritty, VS Code, and custom user-defined files or directories.
+- **Exporters**: WinGet package manifest, Python `pip` requirements, PowerShell modules, user-installed fonts (with `HKCU` registry registration on restore), and (optional) User environment variables (with cross-machine `$HOME` path remapping on restore).
+
+## Installation
+```powershell
+git clone https://github.com/Phanta-Lordon/Backup-CLI.git
+cd Backup-CLI
+.\install.ps1
+```
+
+## Usage
+
+### Launch Interactive TUI (Recommended)
+Simply run `backup-cli` with no arguments. First-time users will enter the **Quick Start** wizard automatically:
+```powershell
+backup-cli
+```
+
+**TUI Keyboard Controls:**
+- `Up` / `Down` / `Home` / `End`: Move cursor
+- `Right`: Open submenu or next-level screen only (ignored on direct-execution actions to prevent accidental triggers)
+- `Enter`: Confirm or execute the selected action
+- `Left` / `Esc` / `Q`: Go back, cancel, or exit
+- `Space`: Toggle item selection (multi-select lists)
+- `A`: Toggle all items (multi-select lists)
+
+### Quick / Headless Backup & Dry-Run
+Run a backup immediately using your saved configuration, or preview without writing/deleting files:
+```powershell
+backup-cli -Quick
+backup-cli -Quick -DryRun
+backup-cli -Quick -WhatIf
+backup-cli -DryRun
+```
+
+### Direct Restore via CLI & Dry-Run
+```powershell
+# Preview restore impact without modifying files
+restore-cli "C:\Users\<user>\Documents\Backup-CLI\backup_20261215_093000.zip" -DryRun
+
+# Restore all items from a snapshot folder or .zip archive
+restore-cli "C:\Users\<user>\Documents\Backup-CLI\backup_20261215_093000"
+restore-cli "C:\Users\<user>\Documents\Backup-CLI\backup_20261215_093000.zip"
+
+# Restore only specific Targets or Exporters
+restore-cli "C:\Users\<user>\Documents\Backup-CLI\backup_20261215_093000.zip" -Only PowerShell,GitConfig
+
+# Restore configs only (skip WinGet, pip, and PowerShell module installation)
+restore-cli "C:\Users\<user>\Documents\Backup-CLI\backup_20261215_093000" -SkipPackages
+```
+
+### Query Activity Log
+```powershell
+# View the latest 20 audit log entries
+get-backup-log
+
+# Filter log entries (e.g. BACKUP, RESTORE, RETENTION, ERROR)
+get-backup-log -Last 10 -Filter RETENTION
+```
+
+## Running Tests
+Backup-CLI includes a Pester test suite (compatible with Pester v3 and v5) covering discovery, backups, `.zip` inspection, retention, selective restore, dry-run previews, activity logging, error resilience, and scheduled task integration:
+```powershell
+Invoke-Pester -Path .\tests\BackupCLI.Tests.ps1
+```
+
+## License
+MIT
