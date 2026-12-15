@@ -1,5 +1,6 @@
 # BackupCLI PowerShell Module: Zero-dependency TUI for Windows terminal backup & restore
 
+$script:BackupCliVersion = "0.3.0"
 $script:ScheduledTaskName = "Backup-CLI Auto Backup"
 
 function Get-DefaultPowerShellProfilePath {
@@ -256,6 +257,30 @@ function Format-MetadataTimestamp {
         return $parsedDt.ToString($OutputFormat, $inv)
     }
     return $raw
+}
+
+function ConvertTo-PortableHomePath {
+    param([string]$RawPath)
+    if ([string]::IsNullOrWhiteSpace($RawPath)) { return $RawPath }
+    $trimmed = Strip-SurroundingQuotes $RawPath
+    if ($trimmed -eq '$PROFILE') { return '$PROFILE' }
+    if ($trimmed -eq "~" -or $trimmed.StartsWith("~/") -or $trimmed.StartsWith("~\")) {
+        return $trimmed.Replace("\", "/")
+    }
+    $resolved = Resolve-ConfigPath $trimmed
+    if ([string]::IsNullOrWhiteSpace($resolved) -or [string]::IsNullOrWhiteSpace($HOME)) {
+        return $trimmed
+    }
+    $homeNorm = $HOME.Replace("/", "\").TrimEnd("\")
+    if ($resolved.Equals($homeNorm, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return "~"
+    }
+    $homePrefix = $homeNorm + "\"
+    if ($resolved.StartsWith($homePrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $rel = $resolved.Substring($homePrefix.Length).Replace("\", "/")
+        return "~/$rel"
+    }
+    return $trimmed
 }
 
 function Update-UserHomeInEnvValue {
@@ -544,10 +569,44 @@ function Get-AllProfileNames {
     return @($names)
 }
 
+function Get-PresetTargetDefinitions {
+    param(
+        [ValidateSet("MinimalPowerShell", "TerminalGit")]
+        [string]$PresetName
+    )
+    $catalog = Get-KnownTargetsCatalog
+    $keys = switch ($PresetName) {
+        "MinimalPowerShell" { @("PowerShell", "WindowsTerminal", "Starship", "OhMyPosh") }
+        "TerminalGit"       { @("PowerShell", "WindowsTerminal", "GitConfig", "SSHConfig", "WSLConfig", "WezTerm", "Alacritty", "Starship") }
+    }
+    $result = [ordered]@{}
+    foreach ($k in $keys) {
+        if (-not $catalog.Contains($k)) { continue }
+        $entry = $catalog[$k]
+        $resolved = Resolve-ConfigPath $entry.source
+        $exists = $false
+        if ($resolved) {
+            try { $exists = Test-Path -LiteralPath $resolved -ErrorAction SilentlyContinue } catch { $exists = $false }
+        }
+        if ($exists) {
+            $result[$k] = [PSCustomObject]@{
+                enabled = $true
+                type    = $entry.type
+                source  = $entry.source
+            }
+        }
+    }
+    return ([PSCustomObject]$result)
+}
+
 function New-BackupProfile {
     param(
         [string]$Name,
-        $CloneFromConfig = $null
+        $CloneFromConfig = $null,
+        [switch]$Blank,
+        [ValidateSet("", "Blank", "MinimalPowerShell", "TerminalGit")]
+        [string]$Preset = "",
+        [string]$TriggerMode = "Interactive"
     )
     if (-not (Test-SafeProfileName $Name)) {
         throw (New-HintException -Message "Invalid profile name '$Name'." -Hint "Use alphanumeric characters, hyphens, or underscores without path separators.")
@@ -561,18 +620,79 @@ function New-BackupProfile {
         throw (New-HintException -Message "Profile '$trimmed' already exists." -Hint "Choose a unique profile name or rename the existing profile.")
     }
 
-    $cfg = if ($CloneFromConfig) {
+    $isolatedDest = "~/Documents/Backup-CLI/profiles/$trimmed"
+    $modeLabel = "Clone"
+    $cfg = $null
+
+    if ($Blank -or ($Preset -eq "Blank")) {
+        $modeLabel = "Blank"
+        $cfg = [PSCustomObject]@{
+            initialized        = $true
+            defaultDestination = $isolatedDest
+            maxBackups         = 10
+            compressZip        = $false
+            notifications      = $true
+            scheduledBackup    = [PSCustomObject]@{ enabled = $false; time = "02:00"; frequency = "Daily" }
+            targets            = [PSCustomObject]@{}
+            exporters          = [PSCustomObject]@{
+                WinGet            = $false
+                Pip               = $false
+                PowerShellModules = $false
+                Fonts             = $false
+                UserEnvVars       = $false
+            }
+        }
+    } elseif (-not [string]::IsNullOrWhiteSpace($Preset)) {
+        $modeLabel = "Preset:$Preset"
+        $presetTargets = Get-PresetTargetDefinitions -PresetName $Preset
+        $cfg = [PSCustomObject]@{
+            initialized        = $true
+            defaultDestination = $isolatedDest
+            maxBackups         = 10
+            compressZip        = $false
+            notifications      = $true
+            scheduledBackup    = [PSCustomObject]@{ enabled = $false; time = "02:00"; frequency = "Daily" }
+            targets            = $presetTargets
+            exporters          = [PSCustomObject]@{
+                WinGet            = $false
+                Pip               = $false
+                PowerShellModules = $false
+                Fonts             = $false
+                UserEnvVars       = $false
+            }
+        }
+    } elseif ($CloneFromConfig) {
         $copy = ((ConvertTo-Json -InputObject $CloneFromConfig -Depth 6) | ConvertFrom-Json)
         if ($copy.PSObject.Properties["activeProfile"]) {
             $copy.PSObject.Properties.Remove("activeProfile")
         }
         $copy | Add-Member -NotePropertyName "initialized" -NotePropertyValue $true -Force
-        Ensure-ConfigDefaults $copy
+        $cfg = Ensure-ConfigDefaults $copy
     } else {
-        Scan-InstalledEnvironment
+        $activeCfgPath = Get-ProfileConfigPath -ProfileName (Get-ActiveProfileName)
+        $loadedCurrent = $null
+        if (Test-Path -LiteralPath $activeCfgPath) {
+            try {
+                $rawCur = Read-Utf8Text -Path $activeCfgPath
+                if (-not [string]::IsNullOrWhiteSpace($rawCur)) {
+                    $loadedCurrent = $rawCur | ConvertFrom-Json
+                }
+            } catch { $loadedCurrent = $null }
+        }
+        if ($loadedCurrent -and ($loadedCurrent -is [PSCustomObject])) {
+            $copy = ((ConvertTo-Json -InputObject $loadedCurrent -Depth 6) | ConvertFrom-Json)
+            if ($copy.PSObject.Properties["activeProfile"]) {
+                $copy.PSObject.Properties.Remove("activeProfile")
+            }
+            $copy | Add-Member -NotePropertyName "initialized" -NotePropertyValue $true -Force
+            $cfg = Ensure-ConfigDefaults $copy
+        } else {
+            $cfg = Scan-InstalledEnvironment -DefaultDestination $isolatedDest
+        }
     }
+
     Save-BackupConfig -Config $cfg -ProfileName $trimmed
-    Write-ActivityLog -Trigger "Interactive" -Action "PROFILE" -Status "OK" -Details "Action=Created | Profile=$trimmed"
+    Write-ActivityLog -Trigger $TriggerMode -Action "PROFILE" -Status "OK" -Details "Action=Created | Profile=$trimmed | Mode=$modeLabel"
     return $trimmed
 }
 
@@ -1121,6 +1241,436 @@ function Close-BackupSnapshotSource {
     }
 }
 
+# --- Target Health Check & Snapshot Diff Helpers (Read-Only) ---
+
+function Test-FileReadLocked {
+    param([string]$FilePath)
+    if ([string]::IsNullOrWhiteSpace($FilePath) -or -not (Test-Path -LiteralPath $FilePath -PathType Leaf)) {
+        return $false
+    }
+    $fs = $null
+    try {
+        $fs = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        return $false
+    } catch [System.IO.IOException] {
+        return $true
+    } catch [System.UnauthorizedAccessException] {
+        return $true
+    } catch {
+        return $false
+    } finally {
+        if ($fs) { $fs.Dispose() }
+    }
+}
+
+function Test-BackupTargetsHealth {
+    [CmdletBinding()]
+    param(
+        [string]$Profile = "",
+        [switch]$Quiet
+    )
+
+    $profToUse = if ([string]::IsNullOrWhiteSpace($Profile)) { Get-ActiveProfileName } else { $Profile.Trim() }
+    if (-not (Test-SafeProfileName $profToUse)) {
+        Write-BackupError -Message "Invalid profile name '$Profile'." -Hint "Provide a valid profile name without path separators."
+        return $null
+    }
+    $cfg = Get-LoadedBackupConfig -Quick -ProfileName $profToUse -ExplicitProfile:(-not [string]::IsNullOrWhiteSpace($Profile)) -TriggerMode "CLI"
+    if (-not $cfg) { return $null }
+
+    $rows = @()
+    $totalBytes = 0L
+
+    if ($cfg.targets) {
+        foreach ($prop in $cfg.targets.PSObject.Properties) {
+            $tName = $prop.Name
+            $tEnabled = [bool]$prop.Value.enabled
+            $tType = [string]$prop.Value.type
+            $rawSource = [string]$prop.Value.source
+            $resolved = Resolve-ConfigPath $rawSource
+
+            $status = "Missing"
+            $sizeBytes = 0L
+            $lockedFiles = @()
+            $hasReparse = $false
+
+            if ($resolved) {
+                $rawItem = Get-Item -LiteralPath $resolved -Force -ErrorAction SilentlyContinue
+                $exists = Test-Path -LiteralPath $resolved -ErrorAction SilentlyContinue
+                $isSelfReparse = ($null -ne $rawItem) -and (($rawItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+
+                if (-not $exists) {
+                    if ($isSelfReparse) {
+                        $status = "Broken Link"
+                        $hasReparse = $true
+                    } else {
+                        $status = "Missing"
+                    }
+                } elseif ($isSelfReparse) {
+                    $status = "Warning: ReparsePoint"
+                    $hasReparse = $true
+                } elseif (Test-Path -LiteralPath $resolved -PathType Container -ErrorAction SilentlyContinue) {
+                    $queue = New-Object "System.Collections.Generic.Queue[string]"
+                    $queue.Enqueue($resolved)
+                    while ($queue.Count -gt 0) {
+                        $curr = $queue.Dequeue()
+                        $children = @(Get-ChildItem -LiteralPath $curr -Force -ErrorAction SilentlyContinue)
+                        foreach ($c in $children) {
+                            if (($c.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                                $hasReparse = $true
+                                continue
+                            }
+                            if ($c.PSIsContainer) {
+                                $queue.Enqueue($c.FullName)
+                            } else {
+                                $sizeBytes += [long]$c.Length
+                                if (Test-FileReadLocked -FilePath $c.FullName) {
+                                    $lockedFiles += $c.FullName
+                                }
+                            }
+                        }
+                    }
+                    if ($lockedFiles.Count -gt 0) {
+                        $status = "Locked"
+                    } elseif ($hasReparse) {
+                        $status = "Warning: ReparsePoint"
+                    } else {
+                        $status = "OK"
+                    }
+                } else {
+                    if ($rawItem) { $sizeBytes = [long]$rawItem.Length }
+                    if (Test-FileReadLocked -FilePath $resolved) {
+                        $lockedFiles += $resolved
+                        $status = "Locked"
+                    } else {
+                        $status = "OK"
+                    }
+                }
+            }
+
+            if ($tEnabled) {
+                $totalBytes += $sizeBytes
+            }
+            $sizeText = Format-ByteSize $sizeBytes
+            $rows += [PSCustomObject]@{
+                Target       = $tName
+                Enabled      = $tEnabled
+                Type         = $tType
+                Status       = $status
+                SizeBytes    = $sizeBytes
+                SizeText     = $sizeText
+                HasReparse   = $hasReparse
+                LockedCount  = $lockedFiles.Count
+                ResolvedPath = $resolved
+            }
+        }
+    }
+
+    $totalText = Format-ByteSize $totalBytes
+    if (-not $Quiet) {
+        Write-Host "==================================================" -ForegroundColor Cyan
+        Write-Host "  Target Health Check [Profile: $profToUse]" -ForegroundColor White
+        Write-Host "==================================================" -ForegroundColor Cyan
+        if ($rows.Count -eq 0) {
+            Write-Host "  No targets configured in profile '$profToUse'." -ForegroundColor Yellow
+        } else {
+            Write-Host ("  {0,-18} {1,-8} {2,-22} {3,10}  {4}" -f "Target", "Enabled", "Status", "Est.Size", "Path") -ForegroundColor DarkCyan
+            Write-Host ("  " + ("-" * 78)) -ForegroundColor DarkGray
+            foreach ($r in $rows) {
+                $enLabel = if ($r.Enabled) { "Yes" } else { "No" }
+                $color = switch ($r.Status) {
+                    "OK" { if ($r.Enabled) { "Green" } else { "DarkGray" } }
+                    "Missing" { "DarkYellow" }
+                    default { "Red" }
+                }
+                Write-Host ("  {0,-18} {1,-8} {2,-22} {3,10}  {4}" -f $r.Target, $enLabel, $r.Status, $r.SizeText, $r.ResolvedPath) -ForegroundColor $color
+            }
+        }
+        Write-Host ("-" * 50) -ForegroundColor DarkCyan
+        Write-Host "  Total estimated backup size (enabled): $totalText" -ForegroundColor Cyan
+    }
+
+    return [PSCustomObject]@{
+        Profile        = $profToUse
+        TotalSizeBytes = $totalBytes
+        TotalSizeText  = $totalText
+        Results        = @($rows)
+    }
+}
+
+function Format-SignedByteDelta {
+    param([long]$DeltaBytes)
+    if ($DeltaBytes -eq 0) { return "0 B" }
+    $sign = if ($DeltaBytes -gt 0) { "+" } else { "-" }
+    $abs = [math]::Abs($DeltaBytes)
+    if ($abs -lt 1024) {
+        return "$sign$abs B"
+    }
+    return ($sign + (Format-ByteSize $abs))
+}
+
+function Get-FileSha256OrFingerprint {
+    param(
+        [string]$FilePath,
+        [long]$Length = -1,
+        [datetime]$LastWriteUtc = [datetime]::MinValue
+    )
+    $fs = $null
+    $sha = $null
+    try {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $fs = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        $hashBytes = $sha.ComputeHash($fs)
+        return ([System.BitConverter]::ToString($hashBytes)).Replace("-", "")
+    } catch {
+        return "META:${Length}:$($LastWriteUtc.Ticks)"
+    } finally {
+        if ($fs) { $fs.Dispose() }
+        if ($sha) { $sha.Dispose() }
+    }
+}
+
+function Get-SnapshotFileIndex {
+    param([string]$WorkingDir)
+    $index = [ordered]@{}
+    $targetsDir = Join-Path $WorkingDir "targets"
+    if (-not (Test-Path -LiteralPath $targetsDir -PathType Container)) {
+        return $index
+    }
+
+    $targetDirs = @(Get-ChildItem -LiteralPath $targetsDir -Directory -Force -ErrorAction SilentlyContinue | Sort-Object Name)
+    foreach ($td in $targetDirs) {
+        if (($td.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+        $baseLen = $td.FullName.TrimEnd('\', '/').Length + 1
+        $queue = New-Object "System.Collections.Generic.Queue[string]"
+        $queue.Enqueue($td.FullName)
+        while ($queue.Count -gt 0) {
+            $curr = $queue.Dequeue()
+            $children = @(Get-ChildItem -LiteralPath $curr -Force -ErrorAction SilentlyContinue | Sort-Object Name)
+            foreach ($c in $children) {
+                if (($c.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                if ($c.PSIsContainer) {
+                    $queue.Enqueue($c.FullName)
+                } else {
+                    $rel = $c.FullName.Substring($baseLen).Replace("\", "/")
+                    $key = "$($td.Name)/$rel"
+                    $hash = Get-FileSha256OrFingerprint -FilePath $c.FullName -Length $c.Length -LastWriteUtc $c.LastWriteTimeUtc
+                    $index[$key] = [PSCustomObject]@{
+                        Path  = $key
+                        Bytes = [long]$c.Length
+                        Hash  = $hash
+                    }
+                }
+            }
+        }
+    }
+    return $index
+}
+
+function Get-LiveTargetsFileIndex {
+    param($Manifest)
+    $index = [ordered]@{}
+    $rawItems = if ($Manifest -and $Manifest.PSObject.Properties["items"]) { $Manifest.items } else { @() }
+    $targetItems = @($rawItems | Where-Object { $null -ne $_ -and $_.PSObject.Properties["kind"] -and $_.kind -eq "Target" -and $_.PSObject.Properties["name"] -and $_.name })
+
+    foreach ($item in $targetItems) {
+        $tName = [string]$item.name
+        if (-not (Test-SafeTargetName $tName)) { continue }
+        $livePath = Resolve-ConfigPath ([string]$item.source)
+        if ([string]::IsNullOrWhiteSpace($livePath) -or -not (Test-Path -LiteralPath $livePath -ErrorAction SilentlyContinue)) {
+            continue
+        }
+        if (Test-IsReparsePoint -Path $livePath) { continue }
+
+        if ($item.type -eq "Directory" -and (Test-Path -LiteralPath $livePath -PathType Container -ErrorAction SilentlyContinue)) {
+            $baseLen = $livePath.TrimEnd('\', '/').Length + 1
+            $queue = New-Object "System.Collections.Generic.Queue[string]"
+            $queue.Enqueue($livePath)
+            while ($queue.Count -gt 0) {
+                $curr = $queue.Dequeue()
+                $children = @(Get-ChildItem -LiteralPath $curr -Force -ErrorAction SilentlyContinue | Sort-Object Name)
+                foreach ($c in $children) {
+                    if (($c.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                    if ($c.PSIsContainer) {
+                        $queue.Enqueue($c.FullName)
+                    } else {
+                        $rel = $c.FullName.Substring($baseLen).Replace("\", "/")
+                        $key = "$tName/$rel"
+                        $hash = Get-FileSha256OrFingerprint -FilePath $c.FullName -Length $c.Length -LastWriteUtc $c.LastWriteTimeUtc
+                        $index[$key] = [PSCustomObject]@{
+                            Path  = $key
+                            Bytes = [long]$c.Length
+                            Hash  = $hash
+                        }
+                    }
+                }
+            }
+        } elseif (Test-Path -LiteralPath $livePath -PathType Leaf -ErrorAction SilentlyContinue) {
+            $fi = Get-Item -LiteralPath $livePath -Force -ErrorAction SilentlyContinue
+            if ($fi) {
+                $key = "$tName/$($fi.Name)"
+                $hash = Get-FileSha256OrFingerprint -FilePath $fi.FullName -Length $fi.Length -LastWriteUtc $fi.LastWriteTimeUtc
+                $index[$key] = [PSCustomObject]@{
+                    Path  = $key
+                    Bytes = [long]$fi.Length
+                    Hash  = $hash
+                }
+            }
+        }
+    }
+    return $index
+}
+
+function Resolve-SnapshotPathInput {
+    param(
+        [string]$PathOrName,
+        [string]$ProfileName = ""
+    )
+    $cleaned = Strip-SurroundingQuotes $PathOrName
+    if ([string]::IsNullOrWhiteSpace($cleaned)) { return $null }
+    if (Test-Path -LiteralPath $cleaned) {
+        return (Resolve-Path -LiteralPath $cleaned).Path
+    }
+    if ($cleaned -notmatch '[\\/]') {
+        $profToUse = if ([string]::IsNullOrWhiteSpace($ProfileName)) { Get-ActiveProfileName } else { $ProfileName.Trim() }
+        if (Test-SafeProfileName $profToUse) {
+            $cfg = Get-LoadedBackupConfig -Quick -ProfileName $profToUse -TriggerMode "CLI"
+            if ($cfg -and $cfg.defaultDestination) {
+                $destRoot = Resolve-ConfigPath $cfg.defaultDestination
+                if ($destRoot) {
+                    $cand = Join-Path $destRoot $cleaned
+                    if (Test-Path -LiteralPath $cand) { return (Resolve-Path -LiteralPath $cand).Path }
+                    $candZip = "$cand.zip"
+                    if (Test-Path -LiteralPath $candZip) { return (Resolve-Path -LiteralPath $candZip).Path }
+                }
+            }
+        }
+    }
+    return $cleaned
+}
+
+function Compare-BackupSnapshot {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true, Position = 0)]
+        [string]$ReferenceSnapshot,
+        [Parameter(Position = 1)]
+        [string]$DifferenceSnapshot = "",
+        [switch]$AgainstLive,
+        [string]$Profile = "",
+        [switch]$Quiet
+    )
+
+    $useLive = [bool]$AgainstLive -or [string]::IsNullOrWhiteSpace($DifferenceSnapshot)
+    $refInput = Resolve-SnapshotPathInput -PathOrName $ReferenceSnapshot -ProfileName $Profile
+    $diffInput = if ($useLive) { $null } else { Resolve-SnapshotPathInput -PathOrName $DifferenceSnapshot -ProfileName $Profile }
+
+    $refCtx = $null
+    $diffCtx = $null
+    try {
+        try {
+            $refCtx = Open-BackupSnapshotSource -Path $refInput
+        } catch {
+            $hint = if ($_.Exception.Data -and $_.Exception.Data.Contains("Hint")) { [string]$_.Exception.Data["Hint"] } else { "Verify the reference snapshot exists and is valid." }
+            Write-BackupError -Message $_.Exception.Message -Hint $hint
+            return $null
+        }
+
+        $refIndex = Get-SnapshotFileIndex -WorkingDir $refCtx.WorkingDir
+        $diffIndex = $null
+        $diffLabel = "Live Local Files"
+        $modeLabel = "SnapshotVsLive"
+
+        if ($useLive) {
+            $diffIndex = Get-LiveTargetsFileIndex -Manifest $refCtx.Manifest
+        } else {
+            $modeLabel = "SnapshotVsSnapshot"
+            $diffLabel = Split-Path -Path $diffInput -Leaf
+            try {
+                $diffCtx = Open-BackupSnapshotSource -Path $diffInput
+            } catch {
+                $hint = if ($_.Exception.Data -and $_.Exception.Data.Contains("Hint")) { [string]$_.Exception.Data["Hint"] } else { "Verify the difference snapshot exists and is valid." }
+                Write-BackupError -Message $_.Exception.Message -Hint $hint
+                return $null
+            }
+            $diffIndex = Get-SnapshotFileIndex -WorkingDir $diffCtx.WorkingDir
+        }
+
+        $allKeys = New-Object "System.Collections.Generic.HashSet[string]" ([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($k in $refIndex.Keys) { [void]$allKeys.Add([string]$k) }
+        foreach ($k in $diffIndex.Keys) { [void]$allKeys.Add([string]$k) }
+
+        $added = @()
+        $modified = @()
+        $removed = @()
+        $totalDelta = 0L
+
+        foreach ($k in ($allKeys | Sort-Object)) {
+            $inRef = $refIndex.Contains($k)
+            $inDiff = $diffIndex.Contains($k)
+            if ($inDiff -and -not $inRef) {
+                $d = $diffIndex[$k]
+                $delta = [long]$d.Bytes
+                $totalDelta += $delta
+                $added += [PSCustomObject]@{ Path = $k; ReferenceBytes = 0L; DifferenceBytes = $d.Bytes; SizeDelta = $delta; DeltaText = (Format-SignedByteDelta $delta) }
+            } elseif ($inRef -and -not $inDiff) {
+                $r = $refIndex[$k]
+                $delta = -[long]$r.Bytes
+                $totalDelta += $delta
+                $removed += [PSCustomObject]@{ Path = $k; ReferenceBytes = $r.Bytes; DifferenceBytes = 0L; SizeDelta = $delta; DeltaText = (Format-SignedByteDelta $delta) }
+            } else {
+                $r = $refIndex[$k]
+                $d = $diffIndex[$k]
+                if ($r.Hash -ne $d.Hash) {
+                    $delta = [long]$d.Bytes - [long]$r.Bytes
+                    $totalDelta += $delta
+                    $modified += [PSCustomObject]@{ Path = $k; ReferenceBytes = $r.Bytes; DifferenceBytes = $d.Bytes; SizeDelta = $delta; DeltaText = (Format-SignedByteDelta $delta) }
+                }
+            }
+        }
+
+        $refLeaf = Split-Path -Path $refInput -Leaf
+        $totalDeltaText = Format-SignedByteDelta $totalDelta
+        if (-not $Quiet) {
+            Write-Host "==================================================" -ForegroundColor Cyan
+            Write-Host "  Snapshot Diff / Inspect ($modeLabel)" -ForegroundColor White
+            Write-Host "==================================================" -ForegroundColor Cyan
+            Write-Host "  Reference  : $refLeaf" -ForegroundColor Gray
+            Write-Host "  Difference : $diffLabel" -ForegroundColor Gray
+            Write-Host "--------------------------------------------------" -ForegroundColor DarkCyan
+            if ($added.Count -eq 0 -and $modified.Count -eq 0 -and $removed.Count -eq 0) {
+                Write-Host "  No differences detected." -ForegroundColor Green
+            } else {
+                foreach ($a in $added) {
+                    Write-Host "  [ADDED]    $($a.Path) ($($a.DeltaText))" -ForegroundColor Green
+                }
+                foreach ($m in $modified) {
+                    Write-Host "  [MODIFIED] $($m.Path) ($($m.DeltaText))" -ForegroundColor Yellow
+                }
+                foreach ($rm in $removed) {
+                    Write-Host "  [REMOVED]  $($rm.Path) ($($rm.DeltaText))" -ForegroundColor Red
+                }
+            }
+            Write-Host "--------------------------------------------------" -ForegroundColor DarkCyan
+            Write-Host "  Summary: $($added.Count) added, $($modified.Count) modified, $($removed.Count) removed | Net delta: $totalDeltaText" -ForegroundColor Cyan
+        }
+
+        return [PSCustomObject]@{
+            Mode           = $modeLabel
+            Reference      = $refLeaf
+            Difference     = $diffLabel
+            Added          = @($added)
+            Modified       = @($modified)
+            Removed        = @($removed)
+            TotalSizeDelta = $totalDelta
+            DeltaText      = $totalDeltaText
+        }
+    } finally {
+        Close-BackupSnapshotSource $diffCtx
+        Close-BackupSnapshotSource $refCtx
+    }
+}
+
 # --- Windows Scheduled Task Helpers ---
 
 function Decode-WeeklyDaysMask {
@@ -1328,14 +1878,17 @@ function Show-TuiMenu {
     try {
         while ($true) {
             Clear-SafeConsole
-            Write-Host "==================================================" -ForegroundColor Cyan
+            $barWidth = [Math]::Max(50, $Title.Length + 4)
+            $eqBar = "=" * $barWidth
+            $dashBar = "-" * $barWidth
+            Write-Host $eqBar -ForegroundColor Cyan
             Write-Host "  $Title" -ForegroundColor White
-            Write-Host "==================================================" -ForegroundColor Cyan
+            Write-Host $eqBar -ForegroundColor Cyan
             if ($InfoLines -and $InfoLines.Count -gt 0) {
                 foreach ($info in $InfoLines) {
                     Write-Host "  $info" -ForegroundColor Yellow
                 }
-                Write-Host "--------------------------------------------------" -ForegroundColor DarkCyan
+                Write-Host $dashBar -ForegroundColor DarkCyan
             }
             Write-Host "  $Subtitle`n" -ForegroundColor DarkGray
 
@@ -1384,14 +1937,17 @@ function Show-TuiMultiSelect {
     try {
         while ($true) {
             Clear-SafeConsole
-            Write-Host "==================================================" -ForegroundColor Cyan
+            $barWidth = [Math]::Max(50, $Title.Length + 4)
+            $eqBar = "=" * $barWidth
+            $dashBar = "-" * $barWidth
+            Write-Host $eqBar -ForegroundColor Cyan
             Write-Host "  $Title" -ForegroundColor White
-            Write-Host "==================================================" -ForegroundColor Cyan
+            Write-Host $eqBar -ForegroundColor Cyan
             if ($InfoLines -and $InfoLines.Count -gt 0) {
                 foreach ($info in $InfoLines) {
                     Write-Host "  $info" -ForegroundColor Yellow
                 }
-                Write-Host "--------------------------------------------------" -ForegroundColor DarkCyan
+                Write-Host $dashBar -ForegroundColor DarkCyan
             }
             Write-Host "  Up/Down: Move | Space: Toggle | A: All | ${ActionHint} | Left/Esc: Back`n" -ForegroundColor DarkGray
 
@@ -2957,6 +3513,815 @@ function Undo-LastRestore {
     Write-ActivityLog -Trigger $TriggerMode -Action "ROLLBACK" -Status $logStatus -Details $details
 }
 
+# --- Modular Export / Import Bundles & Conflict Protection ---
+
+function Get-InstalledToolsInventory {
+    param([string]$ProfileName = "default")
+
+    $gitInfo = [ordered]@{ available = $false; version = ""; config = [ordered]@{} }
+    $gitCmd = Get-Command git -ErrorAction SilentlyContinue
+    if ($gitCmd) {
+        $gitInfo.available = $true
+        try {
+            $global:LASTEXITCODE = 0
+            $ver = @(& $gitCmd.Source --version 2>$null) -join " "
+            if ($LASTEXITCODE -eq 0) { $gitInfo.version = $ver.Trim() }
+        } catch {}
+        foreach ($cfgKey in @("init.defaultbranch", "core.editor", "core.autocrlf")) {
+            try {
+                $global:LASTEXITCODE = 0
+                $val = @(& $gitCmd.Source config --global --get $cfgKey 2>$null) -join ""
+                if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($val)) {
+                    $gitInfo.config[$cfgKey] = $val.Trim()
+                }
+            } catch {}
+        }
+    }
+
+    $wingetInfo = [ordered]@{ available = $false; packages = @() }
+    $wgCmd = Get-Command winget -ErrorAction SilentlyContinue
+    if ($wgCmd) {
+        $wingetInfo.available = $true
+        $tmpWg = Join-Path ([System.IO.Path]::GetTempPath()) ("BackupCLI_WG_" + [Guid]::NewGuid().ToString("N") + ".json")
+        try {
+            $global:LASTEXITCODE = 0
+            & $wgCmd.Source export -o $tmpWg --accept-source-agreements 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tmpWg)) {
+                $wgObj = (Read-Utf8Text -Path $tmpWg) | ConvertFrom-Json
+                $pkgIds = New-Object "System.Collections.Generic.List[string]"
+                if ($wgObj -and $wgObj.PSObject.Properties["Sources"]) {
+                    foreach ($src in @($wgObj.Sources)) {
+                        if ($src -and $src.PSObject.Properties["Packages"]) {
+                            foreach ($pkg in @($src.Packages)) {
+                                if ($pkg -and $pkg.PSObject.Properties["PackageIdentifier"] -and -not [string]::IsNullOrWhiteSpace([string]$pkg.PackageIdentifier)) {
+                                    $pkgIds.Add([string]$pkg.PackageIdentifier)
+                                }
+                            }
+                        }
+                    }
+                }
+                $wingetInfo.packages = @($pkgIds | Select-Object -Unique | Sort-Object)
+            }
+        } catch {
+        } finally {
+            Remove-Item -LiteralPath $tmpWg -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    $npmInfo = [ordered]@{ available = $false; packages = @() }
+    $npmCmd = Get-Command npm -ErrorAction SilentlyContinue
+    if ($npmCmd) {
+        $npmInfo.available = $true
+        try {
+            $global:LASTEXITCODE = 0
+            $npmRaw = @(& $npmCmd.Source list -g --depth=0 --json 2>$null) -join "`n"
+            if (-not [string]::IsNullOrWhiteSpace($npmRaw)) {
+                $npmObj = $npmRaw | ConvertFrom-Json
+                if ($npmObj -and $npmObj.PSObject.Properties["dependencies"] -and ($npmObj.dependencies -is [PSCustomObject])) {
+                    $pkgs = New-Object "System.Collections.Generic.List[object]"
+                    foreach ($dep in $npmObj.dependencies.PSObject.Properties) {
+                        if ($dep.Name -ieq "npm" -or $dep.Name -ieq "corepack") { continue }
+                        $ver = if ($dep.Value -and $dep.Value.PSObject.Properties["version"]) { [string]$dep.Value.version } else { "" }
+                        $pkgs.Add([ordered]@{ name = $dep.Name; version = $ver })
+                    }
+                    $npmInfo.packages = @($pkgs)
+                }
+            }
+        } catch {}
+    }
+
+    return [ordered]@{
+        schemaVersion = "1.0"
+        exportedAt    = (Get-Date).ToString("o", [System.Globalization.CultureInfo]::InvariantCulture)
+        profile       = $ProfileName
+        managers      = [ordered]@{
+            git    = $gitInfo
+            winget = $wingetInfo
+            npm    = $npmInfo
+        }
+    }
+}
+
+function Export-BackupBundle {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true, Position = 0)]
+        [string]$DestinationPath,
+        [string]$Profile = "",
+        [switch]$IncludeConfig,
+        [switch]$IncludeFiles,
+        [switch]$IncludeTools,
+        [string]$SnapshotPath = "",
+        [switch]$CompressZip,
+        [switch]$Force,
+        [string]$TriggerMode = "CLI"
+    )
+
+    $anyModuleFlag = [bool]$IncludeConfig -or [bool]$IncludeFiles -or [bool]$IncludeTools
+    $doConfig = if ($anyModuleFlag) { [bool]$IncludeConfig } else { $true }
+    $doFiles  = if ($anyModuleFlag) { [bool]$IncludeFiles } else { $true }
+    $doTools  = if ($anyModuleFlag) { [bool]$IncludeTools } else { $false }
+
+    $profToUse = if ([string]::IsNullOrWhiteSpace($Profile)) { Get-ActiveProfileName } else { $Profile.Trim() }
+    if (-not (Test-SafeProfileName $profToUse)) {
+        Write-BackupError -Message "Invalid profile name '$Profile'." -Hint "Provide a valid profile name without path separators."
+        return $null
+    }
+    if ($profToUse -ieq "default") { $profToUse = "default" }
+
+    $cfg = Get-LoadedBackupConfig -Quick -ProfileName $profToUse -ExplicitProfile:(-not [string]::IsNullOrWhiteSpace($Profile)) -TriggerMode $TriggerMode
+    if (-not $cfg) { return $null }
+
+    $cleanedDest = Strip-SurroundingQuotes $DestinationPath
+    if ([string]::IsNullOrWhiteSpace($cleanedDest)) {
+        Write-BackupError -Message "Destination path cannot be empty." -Hint "Specify a valid folder or .zip output path."
+        return $null
+    }
+    $resolvedDest = Resolve-ConfigPath $cleanedDest
+    if (-not [System.IO.Path]::IsPathRooted($resolvedDest)) {
+        $resolvedDest = [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $resolvedDest))
+    }
+    $wantZip = [bool]$CompressZip -or ($resolvedDest -imatch '\.zip$')
+    if ($wantZip -and ($resolvedDest -inotmatch '\.zip$')) {
+        $resolvedDest = "$resolvedDest.zip"
+    }
+
+    if (Test-Path -LiteralPath $resolvedDest) {
+        if (-not $Force) {
+            Write-BackupError -Message "Export destination already exists: '$resolvedDest'." -Hint "Specify a new destination path or pass -Force to overwrite."
+            return $null
+        }
+        if (Test-ContainsReparsePoint -RootPath $resolvedDest) {
+            Write-BackupError -Message "Refused to overwrite destination containing ReparsePoint: '$resolvedDest'." -Hint "Choose a clean destination path."
+            return $null
+        }
+    }
+
+    $stageDir = Join-Path ([System.IO.Path]::GetTempPath()) ("BackupCLI_Export_" + [Guid]::NewGuid().ToString("N"))
+    [System.IO.Directory]::CreateDirectory($stageDir) | Out-Null
+    $snapCtx = $null
+    $exportedModules = @()
+
+    try {
+        if ($doConfig) {
+            $portableTargets = [ordered]@{}
+            if ($cfg.targets) {
+                foreach ($prop in $cfg.targets.PSObject.Properties) {
+                    if (-not (Test-SafeTargetName $prop.Name)) { continue }
+                    $portableTargets[$prop.Name] = [ordered]@{
+                        enabled = [bool]$prop.Value.enabled
+                        type    = [string]$prop.Value.type
+                        source  = (ConvertTo-PortableHomePath ([string]$prop.Value.source))
+                    }
+                }
+            }
+            $portableExporters = [ordered]@{}
+            if ($cfg.exporters) {
+                foreach ($prop in $cfg.exporters.PSObject.Properties) {
+                    $portableExporters[$prop.Name] = [bool]$prop.Value
+                }
+            }
+            $manifestObj = [ordered]@{
+                schemaVersion  = "1.0"
+                exportedAt     = (Get-Date).ToString("o", [System.Globalization.CultureInfo]::InvariantCulture)
+                sourceHostname = $env:COMPUTERNAME
+                profileName    = $profToUse
+                config         = [ordered]@{
+                    defaultDestination = (ConvertTo-PortableHomePath ([string]$cfg.defaultDestination))
+                    maxBackups         = [int]$cfg.maxBackups
+                    compressZip        = [bool]$cfg.compressZip
+                    targets            = $portableTargets
+                    exporters          = $portableExporters
+                }
+            }
+            Write-Utf8Text -Path (Join-Path $stageDir "profile.manifest.json") -Content (ConvertTo-Json -InputObject $manifestObj -Depth 8)
+            $exportedModules += "Config"
+        }
+
+        if ($doFiles) {
+            $snapStage = Join-Path $stageDir "snapshot"
+            [System.IO.Directory]::CreateDirectory($snapStage) | Out-Null
+
+            if (-not [string]::IsNullOrWhiteSpace($SnapshotPath)) {
+                $snapInput = Resolve-SnapshotPathInput -PathOrName $SnapshotPath -ProfileName $profToUse
+                $snapCtx = Open-BackupSnapshotSource -Path $snapInput
+                $children = @(Get-ChildItem -LiteralPath $snapCtx.WorkingDir -Force -ErrorAction SilentlyContinue)
+                foreach ($ch in $children) {
+                    if (($ch.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                    Copy-Item -LiteralPath $ch.FullName -Destination $snapStage -Recurse -Force -ErrorAction Stop
+                }
+            } else {
+                $snapManifest = [ordered]@{
+                    createdAt = (Get-Date).ToString("o", [System.Globalization.CultureInfo]::InvariantCulture)
+                    hostname  = $env:COMPUTERNAME
+                    userHome  = $HOME
+                    items     = @()
+                }
+                if ($cfg.targets) {
+                    foreach ($prop in $cfg.targets.PSObject.Properties) {
+                        if (-not $prop.Value.enabled) { continue }
+                        if (-not (Test-SafeTargetName $prop.Name)) { continue }
+                        $srcPath = Resolve-ConfigPath ([string]$prop.Value.source)
+                        if (-not $srcPath -or -not (Test-Path -LiteralPath $srcPath -ErrorAction SilentlyContinue)) { continue }
+                        if (Test-ContainsReparsePoint -RootPath $srcPath) {
+                            Write-BackupWarning -Message "Skipped Target '$($prop.Name)' in bundle export: contains ReparsePoint." -Hint "ReparsePoints are excluded for safety."
+                            continue
+                        }
+                        $tDest = Join-Path $snapStage "targets\$($prop.Name)"
+                        $isDir = Test-Path -LiteralPath $srcPath -PathType Container -ErrorAction SilentlyContinue
+                        $effType = if ($isDir) { "Directory" } else { "File" }
+                        if ($isDir) {
+                            Copy-Item -LiteralPath $srcPath -Destination $tDest -Recurse -Force -ErrorAction Stop
+                        } else {
+                            [System.IO.Directory]::CreateDirectory($tDest) | Out-Null
+                            Copy-Item -LiteralPath $srcPath -Destination $tDest -Force -ErrorAction Stop
+                        }
+                        $snapManifest.items += [ordered]@{
+                            name   = $prop.Name
+                            kind   = "Target"
+                            type   = $effType
+                            source = (ConvertTo-PortableHomePath ([string]$prop.Value.source))
+                        }
+                    }
+                }
+                Write-Utf8Text -Path (Join-Path $snapStage "manifest.json") -Content (ConvertTo-Json -InputObject $snapManifest -Depth 6)
+            }
+            $exportedModules += "Files"
+        }
+
+        if ($doTools) {
+            $toolsObj = Get-InstalledToolsInventory -ProfileName $profToUse
+            Write-Utf8Text -Path (Join-Path $stageDir "tools.json") -Content (ConvertTo-Json -InputObject $toolsObj -Depth 6)
+            $exportedModules += "Tools"
+        }
+
+        $parentOut = Split-Path -Path $resolvedDest -Parent
+        if ($parentOut) { [System.IO.Directory]::CreateDirectory($parentOut) | Out-Null }
+
+        if ($wantZip) {
+            if (Test-Path -LiteralPath $resolvedDest) {
+                Clear-FileAttributesSafe -TargetPath $resolvedDest
+                Remove-Item -LiteralPath $resolvedDest -Force -ErrorAction Stop
+            }
+            New-ZipArchiveFromDirectory -SourceDir $stageDir -DestinationZip $resolvedDest
+        } else {
+            if (Test-Path -LiteralPath $resolvedDest) {
+                Clear-FileAttributesSafe -TargetPath $resolvedDest
+                Remove-Item -LiteralPath $resolvedDest -Recurse -Force -ErrorAction Stop
+            }
+            [System.IO.Directory]::CreateDirectory($resolvedDest) | Out-Null
+            foreach ($ch in @(Get-ChildItem -LiteralPath $stageDir -Force)) {
+                Copy-Item -LiteralPath $ch.FullName -Destination $resolvedDest -Recurse -Force -ErrorAction Stop
+            }
+        }
+
+        $modsText = $exportedModules -join ","
+        Write-Host "  [OK] Exported bundle ($modsText) for profile '$profToUse' -> $resolvedDest" -ForegroundColor Green
+        Write-ActivityLog -Trigger $TriggerMode -Action "EXPORT" -Status "OK" -Details "Profile=$profToUse | Destination=$resolvedDest | Modules=$modsText | Compressed=$wantZip"
+
+        return [PSCustomObject]@{
+            Profile         = $profToUse
+            DestinationPath = $resolvedDest
+            Compressed      = $wantZip
+            Modules         = @($exportedModules)
+        }
+    } catch {
+        $hint = if ($_.Exception.Data -and $_.Exception.Data.Contains("Hint")) { [string]$_.Exception.Data["Hint"] } else { "Verify destination permissions and snapshot validity." }
+        Write-BackupError -Message "Export failed: $($_.Exception.Message)" -Hint $hint
+        Write-ActivityLog -Trigger $TriggerMode -Action "EXPORT" -Status "ERROR" -Details "Profile=$profToUse | Destination=$resolvedDest | Error=$($_.Exception.Message)"
+        return $null
+    } finally {
+        Close-BackupSnapshotSource $snapCtx
+        if (Test-Path -LiteralPath $stageDir) {
+            Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Resolve-UniqueImportedProfileName {
+    param([string]$BaseName)
+    $all = @(Get-AllProfileNames)
+    $existingSet = New-Object "System.Collections.Generic.HashSet[string]" ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($p in $all) { [void]$existingSet.Add($p) }
+
+    $cand = "${BaseName}_imported"
+    if (-not $existingSet.Contains($cand) -and (Test-SafeProfileName $cand)) { return $cand }
+    $dateCand = "${BaseName}_$(Get-Date -Format 'yyyyMMdd')"
+    if (-not $existingSet.Contains($dateCand) -and (Test-SafeProfileName $dateCand)) { return $dateCand }
+    $idx = 1
+    while ($true) {
+        $nCand = "${BaseName}_imported_$idx"
+        if (-not $existingSet.Contains($nCand) -and (Test-SafeProfileName $nCand)) { return $nCand }
+        $idx++
+    }
+}
+
+function Import-BackupBundle {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [Parameter(Mandatory = $true, Position = 0)]
+        [string]$BundlePath,
+        [string]$TargetProfile = "",
+        [ValidateSet("", "Rename", "SkipConfig", "Overwrite")]
+        [string]$OnConflict = "",
+        [switch]$SkipFiles,
+        [switch]$SkipTools,
+        [switch]$DryRun,
+        [switch]$Force,
+        [string]$TriggerMode = "CLI"
+    )
+
+    $isDryRun = [bool]$DryRun -or [bool]$WhatIfPreference
+    $WhatIfPreference = $false
+
+    $cleanedBundle = Strip-SurroundingQuotes $BundlePath
+    if ([string]::IsNullOrWhiteSpace($cleanedBundle) -or -not (Test-Path -LiteralPath $cleanedBundle)) {
+        Write-BackupError -Message "Import bundle not found: '$BundlePath'." -Hint "Verify the bundle folder or .zip archive path exists."
+        return $null
+    }
+    $resolvedBundle = (Resolve-Path -LiteralPath $cleanedBundle).Path
+    $bundleLeaf = Split-Path -Path $resolvedBundle -Leaf
+    $isZipBundle = (Test-Path -LiteralPath $resolvedBundle -PathType Leaf) -and ($resolvedBundle -imatch '\.zip$')
+
+    $tempDir = $null
+    $workDir = $resolvedBundle
+    $effectiveProfile = Get-ActiveProfileName
+
+    try {
+        if ($isZipBundle) {
+            $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("BackupCLI_Import_" + [Guid]::NewGuid().ToString("N"))
+            [System.IO.Directory]::CreateDirectory($tempDir) | Out-Null
+            Expand-ZipArchiveSafe -ZipPath $resolvedBundle -DestinationRoot $tempDir
+            $workDir = $tempDir
+        }
+
+        $manifestPath = Join-Path $workDir "profile.manifest.json"
+        $snapshotDir = Join-Path $workDir "snapshot"
+        $toolsPath = Join-Path $workDir "tools.json"
+        $hasManifest = Test-Path -LiteralPath $manifestPath
+        $hasSnapshot = Test-Path -LiteralPath $snapshotDir -PathType Container
+        $hasTools = Test-Path -LiteralPath $toolsPath
+
+        if (-not $hasManifest -and -not $hasSnapshot -and -not $hasTools) {
+            Write-BackupError -Message "No valid bundle components found in '$resolvedBundle'." -Hint "Expected profile.manifest.json, snapshot/, or tools.json."
+            Write-ActivityLog -Trigger $TriggerMode -Action "IMPORT" -Status "ERROR" -Details "Profile=$effectiveProfile | Source=$bundleLeaf | Error=EmptyOrInvalidBundle"
+            return $null
+        }
+
+        $configAction = "None"
+        $conflictOccurred = $false
+        $importedConfigObj = $null
+        $desiredProfile = ""
+
+        if ($hasManifest) {
+            $rawMan = Read-Utf8Text -Path $manifestPath
+            if ([string]::IsNullOrWhiteSpace($rawMan)) {
+                throw "profile.manifest.json is empty."
+            }
+            $manObj = $rawMan | ConvertFrom-Json
+            if (-not $manObj -or -not $manObj.PSObject.Properties["config"] -or -not ($manObj.config -is [PSCustomObject])) {
+                throw "profile.manifest.json schema is invalid (missing 'config' object)."
+            }
+
+            $desiredProfile = if (-not [string]::IsNullOrWhiteSpace($TargetProfile)) {
+                $TargetProfile.Trim()
+            } elseif ($manObj.PSObject.Properties["profileName"] -and -not [string]::IsNullOrWhiteSpace([string]$manObj.profileName)) {
+                [string]$manObj.profileName
+            } else {
+                "imported"
+            }
+            $desiredProfile = $desiredProfile.Trim()
+            if ($desiredProfile -ieq "default") { $desiredProfile = "default" }
+            if (-not (Test-SafeProfileName $desiredProfile)) {
+                throw "Invalid target profile name '$desiredProfile' in bundle manifest."
+            }
+
+            # Expand ~/ back to current user's $HOME and build sanitized config
+            $rawCfg = $manObj.config
+            $expandedTargets = [ordered]@{}
+            if ($rawCfg.PSObject.Properties["targets"] -and ($rawCfg.targets -is [PSCustomObject])) {
+                foreach ($tp in $rawCfg.targets.PSObject.Properties) {
+                    if (-not (Test-SafeTargetName $tp.Name)) { continue }
+                    $tv = $tp.Value
+                    if (-not $tv -or -not $tv.PSObject.Properties["source"]) { continue }
+                    $rawSrc = [string]$tv.source
+                    $expandedSrc = if ($rawSrc -eq "~" -or $rawSrc.StartsWith("~/") -or $rawSrc.StartsWith("~\")) {
+                        Resolve-ConfigPath $rawSrc
+                    } else {
+                        $rawSrc
+                    }
+                    $expandedTargets[$tp.Name] = [PSCustomObject]@{
+                        enabled = ConvertTo-StrictBoolean $tv.enabled $true
+                        type    = if ([string]$tv.type -ieq "Directory") { "Directory" } else { "File" }
+                        source  = $expandedSrc
+                    }
+                }
+            }
+            $rawDest = if ($rawCfg.PSObject.Properties["defaultDestination"]) { [string]$rawCfg.defaultDestination } else { "~/Documents/Backup-CLI" }
+            $expandedDest = if ($rawDest -eq "~" -or $rawDest.StartsWith("~/") -or $rawDest.StartsWith("~\")) {
+                Resolve-ConfigPath $rawDest
+            } else {
+                $rawDest
+            }
+            $importedConfigObj = Ensure-ConfigDefaults ([PSCustomObject]@{
+                initialized        = $true
+                defaultDestination = $expandedDest
+                maxBackups         = if ($rawCfg.PSObject.Properties["maxBackups"]) { $rawCfg.maxBackups } else { 5 }
+                compressZip        = if ($rawCfg.PSObject.Properties["compressZip"]) { $rawCfg.compressZip } else { $false }
+                targets            = [PSCustomObject]$expandedTargets
+                exporters          = if ($rawCfg.PSObject.Properties["exporters"]) { $rawCfg.exporters } else { [PSCustomObject]@{} }
+            })
+
+            # Case-insensitive (OrdinalIgnoreCase) conflict detection against existing profiles
+            $allExisting = @(Get-AllProfileNames)
+            $conflictingName = $null
+            foreach ($ex in $allExisting) {
+                if ($ex.Equals($desiredProfile, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $conflictingName = $ex
+                    break
+                }
+            }
+
+            if ($null -ne $conflictingName) {
+                $conflictOccurred = $true
+                if ([string]::IsNullOrWhiteSpace($OnConflict)) {
+                    Write-BackupError -Message "Profile conflict: '$conflictingName' already exists (case-insensitive match for '$desiredProfile')." -Hint "Re-run with -OnConflict Rename, SkipConfig, or Overwrite (with -Force)."
+                    Write-ActivityLog -Trigger $TriggerMode -Action "IMPORT" -Status "ERROR" -Details "Profile=$desiredProfile | Source=$bundleLeaf | Error=ProfileConflictNoPolicy"
+                    return $null
+                }
+                switch ($OnConflict) {
+                    "Rename" {
+                        $newProfName = Resolve-UniqueImportedProfileName -BaseName $desiredProfile
+                        $effectiveProfile = $newProfName
+                        if ($isDryRun) {
+                            Write-Host "[DRY-RUN] Would import profile '$desiredProfile' as renamed profile '$newProfName'." -ForegroundColor Cyan
+                            $configAction = "WouldRename($newProfName)"
+                        } else {
+                            Save-BackupConfig -Config $importedConfigObj -ProfileName $newProfName
+                            Write-Host "  [OK] Imported profile as '$newProfName' (conflict avoided)." -ForegroundColor Green
+                            $configAction = "Renamed($newProfName)"
+                        }
+                    }
+                    "SkipConfig" {
+                        $effectiveProfile = $conflictingName
+                        $configAction = "Skipped(Conflict)"
+                        Write-Host "  [Skipped] Profile config import (-OnConflict SkipConfig); keeping existing '$conflictingName'." -ForegroundColor DarkGray
+                    }
+                    "Overwrite" {
+                        if (-not $Force -and -not $isDryRun) {
+                            Write-BackupError -Message "Overwriting existing profile '$conflictingName' requires -Force." -Hint "Re-run with -OnConflict Overwrite -Force, or use -OnConflict Rename."
+                            Write-ActivityLog -Trigger $TriggerMode -Action "IMPORT" -Status "ERROR" -Details "Profile=$conflictingName | Source=$bundleLeaf | Error=OverwriteWithoutForce"
+                            return $null
+                        }
+                        $effectiveProfile = $conflictingName
+                        $existingPath = Get-ProfileConfigPath -ProfileName $conflictingName
+                        if ($isDryRun) {
+                            Write-Host "[DRY-RUN] Would back up '$existingPath' to '.bak_<timestamp>' and overwrite profile '$conflictingName'." -ForegroundColor Yellow
+                            $configAction = "WouldOverwrite($conflictingName)"
+                        } else {
+                            if (Test-Path -LiteralPath $existingPath) {
+                                $bakCfg = New-UniqueIndexedPath -BasePath "$existingPath.bak_$(Get-Date -Format 'yyyyMMddHHmmss')"
+                                Copy-Item -LiteralPath $existingPath -Destination $bakCfg -Force -ErrorAction Stop
+                            }
+                            Save-BackupConfig -Config $importedConfigObj -ProfileName $conflictingName
+                            Write-Host "  [OK] Overwrote profile '$conflictingName' (previous config backed up)." -ForegroundColor Yellow
+                            $configAction = "Overwritten($conflictingName)"
+                        }
+                    }
+                }
+            } else {
+                $effectiveProfile = $desiredProfile
+                if ($isDryRun) {
+                    Write-Host "[DRY-RUN] Would create imported profile '$desiredProfile'." -ForegroundColor Cyan
+                    $configAction = "WouldCreate($desiredProfile)"
+                } else {
+                    Save-BackupConfig -Config $importedConfigObj -ProfileName $desiredProfile
+                    Write-Host "  [OK] Imported profile '$desiredProfile'." -ForegroundColor Green
+                    $configAction = "Created($desiredProfile)"
+                }
+            }
+        }
+
+        $filesAction = "Skipped"
+        if ($hasSnapshot -and -not $SkipFiles) {
+            if ($isDryRun) {
+                Restore-BackupCli -BackupFolder $snapshotDir -SkipPackages -DryRun -TriggerMode $TriggerMode -DisplaySourceName $bundleLeaf
+                $filesAction = "DryRun"
+            } else {
+                Restore-BackupCli -BackupFolder $snapshotDir -SkipPackages -TriggerMode $TriggerMode -DisplaySourceName $bundleLeaf
+                $filesAction = "Restored"
+            }
+        }
+
+        $toolsSummary = [PSCustomObject]@{ Installed = 0; Skipped = 0; Failed = 0 }
+        $toolsAction = "Skipped"
+        if ($hasTools -and -not $SkipTools) {
+            $rawTools = Read-Utf8Text -Path $toolsPath
+            $toolsObj = if ([string]::IsNullOrWhiteSpace($rawTools)) { $null } else { $rawTools | ConvertFrom-Json }
+            $commands = New-Object "System.Collections.Generic.List[object]"
+
+            if ($toolsObj -and $toolsObj.PSObject.Properties["managers"]) {
+                $mgrs = $toolsObj.managers
+                if ($mgrs.PSObject.Properties["winget"] -and $mgrs.winget -and $mgrs.winget.PSObject.Properties["packages"]) {
+                    foreach ($pkgId in @($mgrs.winget.packages)) {
+                        $idStr = [string]$pkgId
+                        if ([string]::IsNullOrWhiteSpace($idStr)) { continue }
+                        $commands.Add([PSCustomObject]@{
+                            Manager = "winget"
+                            Package = $idStr
+                            Command = "winget install --id `"$idStr`" --exact --accept-package-agreements --accept-source-agreements"
+                        })
+                    }
+                }
+                if ($mgrs.PSObject.Properties["npm"] -and $mgrs.npm -and $mgrs.npm.PSObject.Properties["packages"]) {
+                    foreach ($np in @($mgrs.npm.packages)) {
+                        $nName = if ($np -is [string]) { $np } elseif ($np -and $np.PSObject.Properties["name"]) { [string]$np.name } else { "" }
+                        if ([string]::IsNullOrWhiteSpace($nName)) { continue }
+                        $commands.Add([PSCustomObject]@{
+                            Manager = "npm"
+                            Package = $nName
+                            Command = "npm install -g `"$nName`""
+                        })
+                    }
+                }
+            }
+
+            Write-Host "--------------------------------------------------" -ForegroundColor DarkCyan
+            Write-Host "  Tools List Install Preview ($($commands.Count) package(s)):" -ForegroundColor Cyan
+            if ($commands.Count -eq 0) {
+                Write-Host "  (No installable packages listed in tools.json)" -ForegroundColor DarkGray
+            } else {
+                foreach ($cmdItem in $commands) {
+                    Write-Host "  [INSTALL CMD] $($cmdItem.Command)" -ForegroundColor Yellow
+                }
+            }
+
+            if ($isDryRun) {
+                $toolsAction = "DryRun($($commands.Count))"
+            } elseif ($commands.Count -gt 0) {
+                $proceedTools = [bool]$Force
+                if (-not $proceedTools) {
+                    $ans = Read-Host "Proceed with installing $($commands.Count) tool(s)? ([Y]es / [N]o)"
+                    $proceedTools = ($ans -match '^[Yy]')
+                }
+                if (-not $proceedTools) {
+                    Write-Host "  [Skipped] Tool installation cancelled by user." -ForegroundColor Yellow
+                    $toolsAction = "Cancelled"
+                } else {
+                    $wgCmd = Get-Command winget -ErrorAction SilentlyContinue
+                    $npmCmd = Get-Command npm -ErrorAction SilentlyContinue
+                    $installedNpmSet = New-Object "System.Collections.Generic.HashSet[string]" ([System.StringComparer]::OrdinalIgnoreCase)
+                    if ($npmCmd) {
+                        try {
+                            $npmInstalledJson = @(& $npmCmd.Source list -g --depth=0 --json 2>$null) -join "`n"
+                            if (-not [string]::IsNullOrWhiteSpace($npmInstalledJson)) {
+                                $npmInstObj = $npmInstalledJson | ConvertFrom-Json
+                                if ($npmInstObj -and $npmInstObj.PSObject.Properties["dependencies"]) {
+                                    foreach ($dp in $npmInstObj.dependencies.PSObject.Properties) { [void]$installedNpmSet.Add($dp.Name) }
+                                }
+                            }
+                        } catch {}
+                    }
+
+                    foreach ($c in $commands) {
+                        try {
+                            if ($c.Manager -eq "winget") {
+                                if (-not $wgCmd) {
+                                    Write-BackupWarning -Message "Skipped winget package '$($c.Package)': winget not available." -Hint "Install App Installer first."
+                                    $toolsSummary.Skipped++
+                                    continue
+                                }
+                                $global:LASTEXITCODE = 0
+                                & $wgCmd.Source list --id $c.Package --exact 2>$null | Out-Null
+                                if ($LASTEXITCODE -eq 0) {
+                                    Write-Host "  [Skipped] Already installed: $($c.Package)" -ForegroundColor DarkGray
+                                    $toolsSummary.Skipped++
+                                    continue
+                                }
+                                $global:LASTEXITCODE = 0
+                                & $wgCmd.Source install --id $c.Package --exact --accept-package-agreements --accept-source-agreements
+                                if ($LASTEXITCODE -ne 0) { throw "winget install exited with code $LASTEXITCODE." }
+                                Write-Host "  [OK] Installed $($c.Package)" -ForegroundColor Green
+                                $toolsSummary.Installed++
+                            } elseif ($c.Manager -eq "npm") {
+                                if (-not $npmCmd) {
+                                    Write-BackupWarning -Message "Skipped npm package '$($c.Package)': npm not available." -Hint "Install Node.js/npm first."
+                                    $toolsSummary.Skipped++
+                                    continue
+                                }
+                                if ($installedNpmSet.Contains($c.Package)) {
+                                    Write-Host "  [Skipped] Already installed: $($c.Package)" -ForegroundColor DarkGray
+                                    $toolsSummary.Skipped++
+                                    continue
+                                }
+                                $global:LASTEXITCODE = 0
+                                & $npmCmd.Source install -g $c.Package
+                                if ($LASTEXITCODE -ne 0) { throw "npm install exited with code $LASTEXITCODE." }
+                                Write-Host "  [OK] Installed $($c.Package)" -ForegroundColor Green
+                                $toolsSummary.Installed++
+                            }
+                        } catch {
+                            $toolsSummary.Failed++
+                            Write-BackupWarning -Message "Failed to install $($c.Manager) package '$($c.Package)': $($_.Exception.Message)" -Hint "Continuing remaining packages."
+                        }
+                    }
+                    Write-Host "  Tools Summary: $($toolsSummary.Installed) installed, $($toolsSummary.Skipped) skipped, $($toolsSummary.Failed) failed" -ForegroundColor Cyan
+                    $toolsAction = "Installed=$($toolsSummary.Installed),Skipped=$($toolsSummary.Skipped),Failed=$($toolsSummary.Failed)"
+                }
+            }
+        }
+
+        if (-not $isDryRun) {
+            $impStatus = if ($toolsSummary.Failed -gt 0) { "WARN" } else { "OK" }
+            Write-ActivityLog -Trigger $TriggerMode -Action "IMPORT" -Status $impStatus -Details "Profile=$effectiveProfile | Source=$bundleLeaf | Conflict=$conflictOccurred | Config=$configAction | Files=$filesAction | Tools=$toolsAction"
+        }
+
+        return [PSCustomObject]@{
+            Profile          = $effectiveProfile
+            DryRun           = $isDryRun
+            ConflictDetected = $conflictOccurred
+            ConfigAction     = $configAction
+            FilesAction      = $filesAction
+            ToolsSummary     = $toolsSummary
+        }
+    } catch {
+        $hint = if ($_.Exception.Data -and $_.Exception.Data.Contains("Hint")) { [string]$_.Exception.Data["Hint"] } else { "Verify the bundle path, JSON manifest, and permissions." }
+        Write-BackupError -Message "Import failed: $($_.Exception.Message)" -Hint $hint
+        Write-ActivityLog -Trigger $TriggerMode -Action "IMPORT" -Status "ERROR" -Details "Profile=$effectiveProfile | Source=$bundleLeaf | Error=$($_.Exception.Message)"
+        return $null
+    } finally {
+        if ($tempDir -and (Test-Path -LiteralPath $tempDir)) {
+            Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Show-TargetHealthInteractive {
+    param([string]$ProfileName = "default")
+    Clear-SafeConsole
+    [void](Test-BackupTargetsHealth -Profile $ProfileName)
+    Write-Host "`nPress any key to return to menu..."
+    [void](Read-SafeKey)
+}
+
+function Show-SnapshotDiffInteractive {
+    param(
+        [string]$DestinationRoot,
+        [string]$ProfileName = "default"
+    )
+
+    $snapshots = @(Get-BackupSnapshotDetails -DestinationRoot $DestinationRoot)
+    if ($snapshots.Count -eq 0) {
+        Clear-SafeConsole
+        Write-Warning "No backup snapshots found in $DestinationRoot."
+        Write-Host "`nPress any key to return to menu..."
+        [void](Read-SafeKey)
+        return
+    }
+
+    $snapLabels = @($snapshots | ForEach-Object { $_.DisplayText })
+    $pick1 = Show-TuiMenu -Title "Snapshot Diff / Inspect - Select Reference Snapshot" -SubmenuIndices @(0..($snapLabels.Count - 1)) -Options $snapLabels
+    if ($pick1 -lt 0) { return }
+    $refSnap = $snapshots[$pick1]
+
+    $modeOptions = @("Compare against Live Local Files", "Compare against Another Snapshot")
+    $modePick = Show-TuiMenu -Title "Select Diff Comparison Mode" -InfoLines @("Reference: $($refSnap.Name)") -SubmenuIndices @(1) -Options $modeOptions
+    if ($modePick -lt 0) { return }
+
+    if ($modePick -eq 0) {
+        Clear-SafeConsole
+        [void](Compare-BackupSnapshot -ReferenceSnapshot $refSnap.FullName -AgainstLive -Profile $ProfileName)
+    } else {
+        if ($snapshots.Count -lt 2) {
+            Clear-SafeConsole
+            Write-BackupWarning -Message "Need at least 2 snapshots to compare Snapshot vs. Snapshot." -Hint "Use 'Compare against Live Local Files' or create another snapshot."
+        } else {
+            $pick2 = Show-TuiMenu -Title "Select Second Snapshot to Compare" -SubmenuIndices @() -Options $snapLabels
+            if ($pick2 -lt 0) { return }
+            Clear-SafeConsole
+            [void](Compare-BackupSnapshot -ReferenceSnapshot $refSnap.FullName -DifferenceSnapshot $snapshots[$pick2].FullName -Profile $ProfileName)
+        }
+    }
+    Write-Host "`nPress any key to return to menu..."
+    [void](Read-SafeKey)
+}
+
+function Show-ExportBundleInteractive {
+    param([string]$ProfileName = "default")
+
+    $modItems = @(
+        [PSCustomObject]@{ Name = "Profile Config"; Kind = "profile.manifest.json"; Enabled = $true },
+        [PSCustomObject]@{ Name = "Snapshot Files"; Kind = "snapshot/"; Enabled = $true },
+        [PSCustomObject]@{ Name = "Tools List"; Kind = "tools.json"; Enabled = $false }
+    )
+    $selected = Show-TuiMultiSelect -Title "Export Backup Bundle [$ProfileName]" -InfoLines @("Press Enter immediately for Quick Default (Config + Files), or Space to toggle.") -ActionHint "Enter: Accept & Export" -Items $modItems
+    if ($null -eq $selected) { return }
+
+    $incCfg = [bool]$selected[0].Enabled
+    $incFiles = [bool]$selected[1].Enabled
+    $incTools = [bool]$selected[2].Enabled
+    if (-not ($incCfg -or $incFiles -or $incTools)) {
+        Clear-SafeConsole
+        Write-Host "No export modules selected. Export cancelled." -ForegroundColor Yellow
+        Write-Host "`nPress any key to return to menu..."
+        [void](Read-SafeKey)
+        return
+    }
+
+    Clear-SafeConsole
+    $defaultOut = "~/Documents/Backup-CLI/export_${ProfileName}_$(Get-Date -Format 'yyyyMMdd_HHmmss').zip"
+    $userOut = Read-Host "Export destination folder or .zip (Press Enter for '$defaultOut')"
+    $destPath = if ([string]::IsNullOrWhiteSpace($userOut)) { $defaultOut } else { Strip-SurroundingQuotes $userOut }
+
+    [void](Export-BackupBundle -DestinationPath $destPath -Profile $ProfileName -IncludeConfig:$incCfg -IncludeFiles:$incFiles -IncludeTools:$incTools -TriggerMode "Interactive")
+    Write-Host "`nPress any key to return to menu..."
+    [void](Read-SafeKey)
+}
+
+function Show-ImportBundleInteractive {
+    Clear-SafeConsole
+    Write-Host "==================================================" -ForegroundColor Cyan
+    Write-Host "  Import Backup Bundle" -ForegroundColor White
+    Write-Host "==================================================" -ForegroundColor Cyan
+    $bundleInput = Read-Host "Enter bundle folder or .zip path (leave blank to cancel)"
+    if ([string]::IsNullOrWhiteSpace($bundleInput)) { return }
+    $cleanedPath = Strip-SurroundingQuotes $bundleInput
+    $resolvedPath = Resolve-ConfigPath $cleanedPath
+    if (-not $resolvedPath -or -not (Test-Path -LiteralPath $resolvedPath)) {
+        Write-BackupError -Message "Bundle not found at '$bundleInput'." -Hint "Verify the folder or .zip path exists."
+        Write-Host "`nPress any key to return to menu..."
+        [void](Read-SafeKey)
+        return
+    }
+
+    # Pre-check conflict in interactive mode so we never overwrite silently
+    $onConflict = ""
+    $targetProfOverride = ""
+    $forceOverwrite = $false
+    $isZip = (Test-Path -LiteralPath $resolvedPath -PathType Leaf) -and ($resolvedPath -imatch '\.zip$')
+    $peekTemp = $null
+    try {
+        $peekDir = $resolvedPath
+        if ($isZip) {
+            $peekTemp = Join-Path ([System.IO.Path]::GetTempPath()) ("BackupCLI_Peek_" + [Guid]::NewGuid().ToString("N"))
+            [System.IO.Directory]::CreateDirectory($peekTemp) | Out-Null
+            Expand-ZipArchiveSafe -ZipPath $resolvedPath -DestinationRoot $peekTemp
+            $peekDir = $peekTemp
+        }
+        $manFile = Join-Path $peekDir "profile.manifest.json"
+        if (Test-Path -LiteralPath $manFile) {
+            $manObj = (Read-Utf8Text -Path $manFile) | ConvertFrom-Json
+            $candProf = if ($manObj -and $manObj.PSObject.Properties["profileName"]) { [string]$manObj.profileName } else { "" }
+            if (-not [string]::IsNullOrWhiteSpace($candProf)) {
+                $existingMatch = @(Get-AllProfileNames | Where-Object { $_.Equals($candProf.Trim(), [System.StringComparison]::OrdinalIgnoreCase) })
+                if ($existingMatch.Count -gt 0) {
+                    $suggested = Resolve-UniqueImportedProfileName -BaseName $candProf.Trim()
+                    $cPick = Show-TuiMenu -Title "Profile Conflict Detected: '$($existingMatch[0])'" -InfoLines @("A profile matching '$($existingMatch[0])' already exists (case-insensitive).") -SubmenuIndices @() -Options @(
+                        "Import as new profile (Default: $suggested)",
+                        "Files / Tools only (Keep local profile config)",
+                        "Overwrite existing profile (Creates .bak_ backup)"
+                    )
+                    if ($cPick -lt 0) { return }
+                    switch ($cPick) {
+                        0 {
+                            Clear-SafeConsole
+                            $customName = Read-Host "New profile name (Press Enter for '$suggested')"
+                            if ([string]::IsNullOrWhiteSpace($customName)) {
+                                $onConflict = "Rename"
+                            } else {
+                                $customTrim = $customName.Trim()
+                                if (-not (Test-SafeProfileName $customTrim)) {
+                                    Write-BackupError -Message "Invalid profile name '$customTrim'." -Hint "Use letters, digits, hyphens, or underscores."
+                                    Write-Host "`nPress any key to return to menu..."
+                                    [void](Read-SafeKey)
+                                    return
+                                }
+                                $targetProfOverride = $customTrim
+                            }
+                        }
+                        1 { $onConflict = "SkipConfig" }
+                        2 {
+                            $confirmOw = Show-TuiMenu -Title "Confirm Overwrite Profile '$($existingMatch[0])'" -InfoLines @("Existing config will be backed up as .bak_<timestamp>.") -SubmenuIndices @() -Options @("Confirm Overwrite", "Cancel")
+                            if ($confirmOw -ne 0) { return }
+                            $onConflict = "Overwrite"
+                            $forceOverwrite = $true
+                        }
+                    }
+                }
+            }
+        }
+    } finally {
+        if ($peekTemp -and (Test-Path -LiteralPath $peekTemp)) {
+            Remove-Item -LiteralPath $peekTemp -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    Clear-SafeConsole
+    [void](Import-BackupBundle -BundlePath $resolvedPath -TargetProfile $targetProfOverride -OnConflict $onConflict -Force:$forceOverwrite -TriggerMode "Interactive")
+    Write-Host "`nPress any key to return to menu..."
+    [void](Read-SafeKey)
+}
+
 function Show-RollbackInteractive {
     param([string]$ProfileName = "")
     $record = Get-LoadedLastRestoreRecord
@@ -3015,20 +4380,34 @@ function Show-ProfileMenuInteractive {
                 }
             }
             1 {
-                Clear-SafeConsole
-                Write-Host "Create New Profile" -ForegroundColor Cyan
-                $newName = Read-Host "Enter new profile name (leave blank to cancel)"
-                if (-not [string]::IsNullOrWhiteSpace($newName)) {
-                    try {
-                        $createdName = New-BackupProfile -Name $newName -CloneFromConfig $CurrentConfig
-                        $activeProf = Set-ActiveProfileName -ProfileName $createdName
-                        Write-Host "Created and activated profile '$createdName'." -ForegroundColor Green
-                    } catch {
-                        $hint = if ($_.Exception.Data -and $_.Exception.Data.Contains("Hint")) { [string]$_.Exception.Data["Hint"] } else { "Check the profile name and try again." }
-                        Write-BackupError -Message $_.Exception.Message -Hint $hint
+                $modeOptions = @(
+                    "Clone current profile",
+                    "Blank profile (Fresh start, empty targets)",
+                    "Preset: MinimalPowerShell",
+                    "Preset: TerminalGit"
+                )
+                $modeIdx = Show-TuiMenu -Title "Create New Profile - Select Template" -Subtitle "Up/Down: Move | Enter: Select | Left/Esc/Q: Cancel" -SubmenuIndices @() -Options $modeOptions
+                if ($modeIdx -ge 0) {
+                    Clear-SafeConsole
+                    Write-Host "Create New Profile ($($modeOptions[$modeIdx]))" -ForegroundColor Cyan
+                    $newName = Read-Host "Enter new profile name (leave blank to cancel)"
+                    if (-not [string]::IsNullOrWhiteSpace($newName)) {
+                        try {
+                            $createdName = switch ($modeIdx) {
+                                0 { New-BackupProfile -Name $newName -CloneFromConfig $CurrentConfig -TriggerMode "Interactive" }
+                                1 { New-BackupProfile -Name $newName -Blank -TriggerMode "Interactive" }
+                                2 { New-BackupProfile -Name $newName -Preset "MinimalPowerShell" -TriggerMode "Interactive" }
+                                3 { New-BackupProfile -Name $newName -Preset "TerminalGit" -TriggerMode "Interactive" }
+                            }
+                            $activeProf = Set-ActiveProfileName -ProfileName $createdName
+                            Write-Host "Created and activated profile '$createdName'." -ForegroundColor Green
+                        } catch {
+                            $hint = if ($_.Exception.Data -and $_.Exception.Data.Contains("Hint")) { [string]$_.Exception.Data["Hint"] } else { "Check the profile name and try again." }
+                            Write-BackupError -Message $_.Exception.Message -Hint $hint
+                        }
+                        Write-Host "`nPress any key to continue..."
+                        [void](Read-SafeKey)
                     }
-                    Write-Host "`nPress any key to continue..."
-                    [void](Read-SafeKey)
                 }
             }
             2 {
@@ -3191,16 +4570,27 @@ function Start-BackupCli {
     }
 
     while ($true) {
+        $totalTargets = if ($config.targets) { @($config.targets.PSObject.Properties).Count } else { 0 }
         $targetCount = if ($config.targets) { @($config.targets.PSObject.Properties | Where-Object { $_.Value.enabled }).Count } else { 0 }
         $exporterCount = if ($config.exporters) { @($config.exporters.PSObject.Properties | Where-Object { $_.Value }).Count } else { 0 }
         $enabledCount = $targetCount + $exporterCount
         $retLabel = if ([int]$config.maxBackups -gt 0) { "Keep $($config.maxBackups)" } else { "Unlimited" }
         $zipLabel = if ($config.compressZip) { "ON" } else { "OFF" }
         $schedStatus = Get-BackupScheduleStatus
+        $startLabel = if ($totalTargets -eq 0) {
+            "Start Backup Now (0 targets configured, $exporterCount exporter(s))"
+        } else {
+            "Start Backup Now ($enabledCount items enabled)"
+        }
+        $menuInfo = if ($totalTargets -eq 0) {
+            @("Profile '$activeProfile': 0 targets configured. Open 'Configure Backup Targets' or 'Add Custom Target'.")
+        } else {
+            @()
+        }
 
         $menuOptions = @(
-            "Start Backup Now ($enabledCount items enabled)",
-            "Select Items to Backup (Detected Tools & Exporters)",
+            $startLabel,
+            "Configure Backup Targets (Select Detected Tools & Exporters)",
             "Add Custom Target",
             "Change Backup Destination [$($config.defaultDestination)]",
             "Set Retention Limit (Max Backups: $retLabel)",
@@ -3212,10 +4602,14 @@ function Start-BackupCli {
             "Switch Profile [$activeProfile]",
             "View Activity Log",
             "Re-scan Installed Tools",
+            "Target Health Check",
+            "Snapshot Diff / Inspect",
+            "Export Backup Bundle",
+            "Import Backup Bundle",
             "Exit"
         )
 
-        $choice = Show-TuiMenu -Title "Backup-CLI - Terminal Environment Manager [$activeProfile]" -SubmenuIndices @(1, 6, 7, 8, 10, 11) -Options $menuOptions
+        $choice = Show-TuiMenu -Title "Backup-CLI v$script:BackupCliVersion - Terminal Environment Manager [$activeProfile]" -InfoLines $menuInfo -SubmenuIndices @(1, 6, 7, 8, 10, 11, 13, 14, 15, 16) -Options $menuOptions
         if ($choice -eq -1 -or $choice -eq ($menuOptions.Count - 1)) {
             Clear-SafeConsole
             break
@@ -3303,6 +4697,21 @@ function Start-BackupCli {
                 Write-Host "Scan complete. Press any key to continue..." -ForegroundColor Green
                 [void](Read-SafeKey)
             }
+            13 {
+                Show-TargetHealthInteractive -ProfileName $activeProfile
+            }
+            14 {
+                $destRoot = Resolve-ConfigPath $config.defaultDestination
+                Show-SnapshotDiffInteractive -DestinationRoot $destRoot -ProfileName $activeProfile
+            }
+            15 {
+                Show-ExportBundleInteractive -ProfileName $activeProfile
+            }
+            16 {
+                Show-ImportBundleInteractive
+                $reloadedAfterImp = Get-LoadedBackupConfig -Quick -ProfileName $activeProfile -TriggerMode "Interactive"
+                if ($reloadedAfterImp) { $config = $reloadedAfterImp }
+            }
         }
     }
 }
@@ -3313,4 +4722,4 @@ Set-Alias -Name get-backup-log -Value Get-BackupCliLog
 Set-Alias -Name remove-backup -Value Remove-BackupSnapshot
 Set-Alias -Name undo-restore -Value Undo-LastRestore
 
-Export-ModuleMember -Function Start-BackupCli, Restore-BackupCli, Get-BackupCliLog, Remove-BackupSnapshot, Undo-LastRestore -Alias backup-cli, restore-cli, get-backup-log, remove-backup, undo-restore
+Export-ModuleMember -Function Start-BackupCli, Restore-BackupCli, Get-BackupCliLog, Remove-BackupSnapshot, Undo-LastRestore, Test-BackupTargetsHealth, Compare-BackupSnapshot, Export-BackupBundle, Import-BackupBundle -Alias backup-cli, restore-cli, get-backup-log, remove-backup, undo-restore

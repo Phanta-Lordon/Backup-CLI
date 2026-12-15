@@ -57,12 +57,16 @@ Describe "Backup-CLI Test Suite" {
         It "Exports standard Verb-Noun functions and short aliases with zero import warnings" {
             $exportedFuncs = @($script:Module.ExportedFunctions.Keys)
             $exportedAliases = @($script:Module.ExportedAliases.Keys)
-            Assert-Equal $exportedFuncs.Count 5
+            Assert-Equal $exportedFuncs.Count 9
             Assert-True ($exportedFuncs -contains "Start-BackupCli")
             Assert-True ($exportedFuncs -contains "Restore-BackupCli")
             Assert-True ($exportedFuncs -contains "Get-BackupCliLog")
             Assert-True ($exportedFuncs -contains "Remove-BackupSnapshot")
             Assert-True ($exportedFuncs -contains "Undo-LastRestore")
+            Assert-True ($exportedFuncs -contains "Test-BackupTargetsHealth")
+            Assert-True ($exportedFuncs -contains "Compare-BackupSnapshot")
+            Assert-True ($exportedFuncs -contains "Export-BackupBundle")
+            Assert-True ($exportedFuncs -contains "Import-BackupBundle")
             Assert-Equal $exportedAliases.Count 5
             Assert-True ($exportedAliases -contains "backup-cli")
             Assert-True ($exportedAliases -contains "restore-cli")
@@ -527,6 +531,7 @@ Describe "Backup-CLI Test Suite" {
 
             Assert-Equal $proc.ExitCode 0
             Assert-True ([string]::IsNullOrWhiteSpace($stderr))
+            Assert-Match $stdout "Backup-CLI v0\.3\.0 - Terminal Environment Manager"
             Assert-Match $stdout "Preview & Select Items to Restore"
             Assert-Match $stdout "Confirm Restore Preview"
             Assert-Match $stdout "WILL OVERWRITE"
@@ -1998,6 +2003,360 @@ Describe "Backup-CLI Test Suite" {
             Assert-True $res.HasRestore
             Assert-True $res.HasRollback
             Assert-True $res.HasDelete
+        }
+    }
+
+    Context "v0.3.0 Blank/Preset Profiles, Target Health, Snapshot Diff & Modular Export/Import" {
+        It "Creates Blank and Preset profiles with existing-path filtering, isolated destination, and PROFILE audit logs" {
+            $pStage = Join-Path $script:ScratchRoot "v021_prof_stage"
+            New-Item -ItemType Directory -Force -Path $pStage | Out-Null
+            Copy-Item -LiteralPath (Join-Path $script:RepoRoot "BackupCLI.psm1") -Destination $pStage -Force
+            $pMod = Import-Module (Join-Path $pStage "BackupCLI.psm1") -Force -PassThru
+
+            $res = & $pMod {
+                param($scratch)
+                $origAppData = $env:APPDATA
+                $origLocal = $env:LOCALAPPDATA
+                $fakeApp = Join-Path $scratch "v021_appdata"
+                $fakeLocal = Join-Path $scratch "v021_local"
+                New-Item -ItemType Directory -Force -Path (Join-Path $fakeApp "alacritty") | Out-Null
+                New-Item -ItemType Directory -Force -Path $fakeLocal | Out-Null
+                $env:APPDATA = $fakeApp
+                $env:LOCALAPPDATA = $fakeLocal
+
+                try {
+                    $blankName = New-BackupProfile -Name "clean_blank" -Blank
+                    $blankPath = Get-ProfileConfigPath -ProfileName $blankName
+                    $blankCfg = (Read-Utf8Text -Path $blankPath) | ConvertFrom-Json
+
+                    $presetName = New-BackupProfile -Name "term_preset" -Preset "TerminalGit"
+                    $presetPath = Get-ProfileConfigPath -ProfileName $presetName
+                    $presetCfg = (Read-Utf8Text -Path $presetPath) | ConvertFrom-Json
+
+                    $minName = New-BackupProfile -Name "min_ps" -Preset "MinimalPowerShell"
+                    $minCfg = (Read-Utf8Text -Path (Get-ProfileConfigPath -ProfileName $minName)) | ConvertFrom-Json
+
+                    $logs = @(get-backup-log -Last 10 -Filter PROFILE)
+
+                    [PSCustomObject]@{
+                        BlankEmptyTargets   = (@($blankCfg.targets.PSObject.Properties).Count -eq 0)
+                        BlankMaxBackups10   = ([int]$blankCfg.maxBackups -eq 10)
+                        BlankCompressFalse  = ($blankCfg.compressZip -eq $false)
+                        BlankNotifTrue      = ($blankCfg.notifications -eq $true)
+                        BlankSchedDisabled  = ($blankCfg.scheduledBackup.enabled -eq $false -and $blankCfg.scheduledBackup.time -eq "02:00")
+                        BlankIsolatedDest   = ($blankCfg.defaultDestination -eq "~/Documents/Backup-CLI/profiles/clean_blank")
+                        PresetHasAlacritty  = ($null -ne $presetCfg.targets.PSObject.Properties["Alacritty"])
+                        PresetSkipsOhMyPosh = ($null -eq $minCfg.targets.PSObject.Properties["OhMyPosh"])
+                        PresetIsolatedDest  = ($presetCfg.defaultDestination -eq "~/Documents/Backup-CLI/profiles/term_preset")
+                        ProfileLogsCount    = $logs.Count
+                        HasBlankAudit       = (($logs -join "`n") -match "Profile=clean_blank \| Mode=Blank")
+                        HasPresetAudit      = (($logs -join "`n") -match "Profile=term_preset \| Mode=Preset:TerminalGit")
+                    }
+                } finally {
+                    $env:APPDATA = $origAppData
+                    $env:LOCALAPPDATA = $origLocal
+                }
+            } $script:ScratchRoot
+
+            Assert-True $res.BlankEmptyTargets
+            Assert-True $res.BlankMaxBackups10
+            Assert-True $res.BlankCompressFalse
+            Assert-True $res.BlankNotifTrue
+            Assert-True $res.BlankSchedDisabled
+            Assert-True $res.BlankIsolatedDest
+            Assert-True $res.PresetHasAlacritty
+            Assert-True $res.PresetSkipsOhMyPosh
+            Assert-True $res.PresetIsolatedDest
+            Assert-True ($res.ProfileLogsCount -ge 3)
+            Assert-True $res.HasBlankAudit
+            Assert-True $res.HasPresetAudit
+        }
+
+        It "Detects OK, Missing, Locked, and ReparsePoint targets in Test-BackupTargetsHealth without modifying files" {
+            $hStage = Join-Path $script:ScratchRoot "v021_health_stage"
+            New-Item -ItemType Directory -Force -Path $hStage | Out-Null
+            Copy-Item -LiteralPath (Join-Path $script:RepoRoot "BackupCLI.psm1") -Destination $hStage -Force
+            $hMod = Import-Module (Join-Path $hStage "BackupCLI.psm1") -Force -PassThru
+
+            $res = & $hMod {
+                param($scratch)
+                $srcDir = Join-Path $scratch "h_src"
+                $destDir = Join-Path $scratch "h_dest"
+                $linkTarget = Join-Path $scratch "h_junc_target"
+                $juncPath = Join-Path $srcDir "junc_link"
+                New-Item -ItemType Directory -Force -Path $srcDir | Out-Null
+                New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+                New-Item -ItemType Directory -Force -Path $linkTarget | Out-Null
+
+                $okFile = Join-Path $srcDir "ok.txt"
+                $lockFile = Join-Path $srcDir "locked.txt"
+                $missingFile = Join-Path $srcDir "does_not_exist.txt"
+                [System.IO.File]::WriteAllText($okFile, ("X" * 2048), (New-Object System.Text.UTF8Encoding($false)))
+                [System.IO.File]::WriteAllText($lockFile, "lock-bytes", (New-Object System.Text.UTF8Encoding($false)))
+
+                $realJunc = $false
+                try {
+                    $null = New-Item -ItemType Junction -Path $juncPath -Value $linkTarget -ErrorAction Stop
+                    $realJunc = $true
+                } catch {
+                    New-Item -ItemType Directory -Force -Path $juncPath | Out-Null
+                    function Get-Item {
+                        param([string]$LiteralPath, [string]$Path, [switch]$Force, $ErrorAction)
+                        $ri = Microsoft.PowerShell.Management\Get-Item @PSBoundParameters
+                        if ($ri -and $ri.Name -eq "junc_link") {
+                            return [PSCustomObject]@{
+                                FullName      = $ri.FullName
+                                Name          = $ri.Name
+                                PSIsContainer = $true
+                                Attributes    = ($ri.Attributes -bor [System.IO.FileAttributes]::ReparsePoint)
+                                Length        = 0L
+                            }
+                        }
+                        return $ri
+                    }
+                }
+
+                $cfg = [PSCustomObject]@{
+                    initialized        = $true
+                    activeProfile      = "default"
+                    defaultDestination = $destDir
+                    maxBackups         = 5
+                    compressZip        = $false
+                    targets            = [PSCustomObject]@{
+                        OkT     = [PSCustomObject]@{ enabled = $true; type = "File"; source = $okFile }
+                        MissT   = [PSCustomObject]@{ enabled = $true; type = "File"; source = $missingFile }
+                        LockT   = [PSCustomObject]@{ enabled = $true; type = "File"; source = $lockFile }
+                        LinkT   = [PSCustomObject]@{ enabled = $true; type = "Directory"; source = $juncPath }
+                    }
+                    exporters          = [PSCustomObject]@{ WinGet = $false; Pip = $false; PowerShellModules = $false; Fonts = $false; UserEnvVars = $false }
+                }
+                Save-BackupConfig -Config $cfg -ProfileName "default"
+
+                $fs = $null
+                $health = $null
+                try {
+                    $fs = [System.IO.File]::Open($lockFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+                    $health = Test-BackupTargetsHealth -Quiet
+                } finally {
+                    if ($fs) { $fs.Dispose() }
+                    Remove-Item Function:\Get-Item -ErrorAction SilentlyContinue
+                    if ($realJunc -and (Test-Path -LiteralPath $juncPath)) {
+                        $null = cmd /c "rmdir `"$juncPath`""
+                    }
+                }
+
+                $map = @{}
+                foreach ($r in $health.Results) { $map[$r.Target] = $r }
+
+                [PSCustomObject]@{
+                    OkStatus       = $map["OkT"].Status
+                    OkSizePositive = ($map["OkT"].SizeBytes -eq 2048)
+                    MissStatus     = $map["MissT"].Status
+                    LockStatus     = $map["LockT"].Status
+                    LinkStatus     = $map["LinkT"].Status
+                    TotalPositive  = ($health.TotalSizeBytes -ge 2048)
+                    LockUntouched  = ([System.IO.File]::ReadAllText($lockFile) -eq "lock-bytes")
+                }
+            } $script:ScratchRoot
+
+            Assert-Equal $res.OkStatus "OK"
+            Assert-True $res.OkSizePositive
+            Assert-Equal $res.MissStatus "Missing"
+            Assert-Equal $res.LockStatus "Locked"
+            Assert-Equal $res.LinkStatus "Warning: ReparsePoint"
+            Assert-True $res.TotalPositive
+            Assert-True $res.LockUntouched
+        }
+
+        It "Compares snapshots vs snapshots and vs live files across folder and zip archives cleanly" {
+            $dStage = Join-Path $script:ScratchRoot "v021_diff_stage"
+            New-Item -ItemType Directory -Force -Path $dStage | Out-Null
+            Copy-Item -LiteralPath (Join-Path $script:RepoRoot "BackupCLI.psm1") -Destination $dStage -Force
+            $dMod = Import-Module (Join-Path $dStage "BackupCLI.psm1") -Force -PassThru
+
+            $res = & $dMod {
+                param($scratch)
+                $srcDir = Join-Path $scratch "diff_src"
+                $appDir = Join-Path $srcDir "app"
+                $destDir = Join-Path $scratch "diff_dest"
+                New-Item -ItemType Directory -Force -Path $appDir | Out-Null
+                New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+
+                $fKeep = Join-Path $appDir "keep.txt"
+                $fMod  = Join-Path $appDir "mod.txt"
+                $fDel  = Join-Path $appDir "del.txt"
+                [System.IO.File]::WriteAllText($fKeep, "same", (New-Object System.Text.UTF8Encoding($false)))
+                [System.IO.File]::WriteAllText($fMod, "v1", (New-Object System.Text.UTF8Encoding($false)))
+                [System.IO.File]::WriteAllText($fDel, "bye", (New-Object System.Text.UTF8Encoding($false)))
+
+                $cfg1 = [PSCustomObject]@{
+                    initialized = $true; activeProfile = "default"; defaultDestination = $destDir; maxBackups = 5; compressZip = $true
+                    targets = [PSCustomObject]@{ App = [PSCustomObject]@{ enabled = $true; type = "Directory"; source = $appDir } }
+                    exporters = [PSCustomObject]@{ WinGet = $false; Pip = $false; PowerShellModules = $false; Fonts = $false; UserEnvVars = $false }
+                }
+                Save-BackupConfig -Config $cfg1 -ProfileName "default"
+                Invoke-BackupExecution -Config $cfg1
+
+                # Mutate live files: modify mod.txt, remove del.txt, add new.txt
+                [System.IO.File]::WriteAllText($fMod, "v2-longer", (New-Object System.Text.UTF8Encoding($false)))
+                Remove-Item -LiteralPath $fDel -Force
+                $fNew = Join-Path $appDir "new.txt"
+                [System.IO.File]::WriteAllText($fNew, "added", (New-Object System.Text.UTF8Encoding($false)))
+
+                $cfg2 = [PSCustomObject]@{
+                    initialized = $true; activeProfile = "default"; defaultDestination = $destDir; maxBackups = 5; compressZip = $false
+                    targets = $cfg1.targets
+                    exporters = $cfg1.exporters
+                }
+                Start-Sleep -Milliseconds 1100
+                Invoke-BackupExecution -Config $cfg2
+
+                $snaps = @(Get-BackupSnapshots -DestinationRoot $destDir)
+                $zipSnap = $snaps | Where-Object { $_.IsZip } | Select-Object -First 1
+                $dirSnap = $snaps | Where-Object { -not $_.IsZip } | Select-Object -First 1
+
+                $beforeTemp = @(Get-ChildItem -LiteralPath ([System.IO.Path]::GetTempPath()) -Directory -Filter "BackupCLI_Restore_*" -ErrorAction SilentlyContinue).Count
+                $snapDiff = Compare-BackupSnapshot -ReferenceSnapshot $zipSnap.FullName -DifferenceSnapshot $dirSnap.FullName -Quiet
+                $liveDiff = Compare-BackupSnapshot -ReferenceSnapshot $zipSnap.FullName -AgainstLive -Quiet
+                $afterTemp = @(Get-ChildItem -LiteralPath ([System.IO.Path]::GetTempPath()) -Directory -Filter "BackupCLI_Restore_*" -ErrorAction SilentlyContinue).Count
+
+                [PSCustomObject]@{
+                    SnapAddedOk    = (@($snapDiff.Added | Where-Object { $_.Path -eq "App/new.txt" }).Count -eq 1)
+                    SnapModifiedOk = (@($snapDiff.Modified | Where-Object { $_.Path -eq "App/mod.txt" }).Count -eq 1)
+                    SnapRemovedOk  = (@($snapDiff.Removed | Where-Object { $_.Path -eq "App/del.txt" }).Count -eq 1)
+                    LiveAddedOk    = (@($liveDiff.Added | Where-Object { $_.Path -eq "App/new.txt" }).Count -eq 1)
+                    LiveModifiedOk = (@($liveDiff.Modified | Where-Object { $_.Path -eq "App/mod.txt" }).Count -eq 1)
+                    LiveRemovedOk  = (@($liveDiff.Removed | Where-Object { $_.Path -eq "App/del.txt" }).Count -eq 1)
+                    TempCleaned    = ($beforeTemp -eq $afterTemp)
+                }
+            } $script:ScratchRoot
+
+            Assert-True $res.SnapAddedOk
+            Assert-True $res.SnapModifiedOk
+            Assert-True $res.SnapRemovedOk
+            Assert-True $res.LiveAddedOk
+            Assert-True $res.LiveModifiedOk
+            Assert-True $res.LiveRemovedOk
+            Assert-True $res.TempCleaned
+        }
+
+        It "Exports portable bundles with ~/ normalization & tools.json and enforces case-insensitive conflict policies on import" {
+            $eStage = Join-Path $script:ScratchRoot "v021_exp_stage"
+            New-Item -ItemType Directory -Force -Path $eStage | Out-Null
+            Copy-Item -LiteralPath (Join-Path $script:RepoRoot "BackupCLI.psm1") -Destination $eStage -Force
+            $eMod = Import-Module (Join-Path $eStage "BackupCLI.psm1") -Force -PassThru
+
+            $res = & $eMod {
+                param($scratch)
+                $script:hostLog = @()
+                function Write-Host { param([object]$Object, $ForegroundColor, $BackgroundColor, [switch]$NoNewline) $script:hostLog += [string]$Object }
+
+                # Verify exact prefix ~/ normalization (must NOT mangle C:\Users\Alice when HOME=C:\Users\Al)
+                $origHome = $HOME
+                $prefixSafe = $false
+                try {
+                    Set-Variable -Name HOME -Scope Global -Value "C:\Users\Al" -Force
+                    $p1 = ConvertTo-PortableHomePath "C:\Users\Al\tools\cfg.json"
+                    $p2 = ConvertTo-PortableHomePath "C:\Users\Alice\tools\cfg.json"
+                    $prefixSafe = ($p1 -eq "~/tools/cfg.json") -and ($p2 -eq "C:\Users\Alice\tools\cfg.json")
+                } finally {
+                    Set-Variable -Name HOME -Scope Global -Value $origHome -Force
+                }
+
+                # Create a target inside a folder under $HOME? No: keep all I/O strictly inside $scratch!
+                $srcDir = Join-Path $scratch "exp_src"
+                $destDir = Join-Path $scratch "exp_dest"
+                New-Item -ItemType Directory -Force -Path $srcDir | Out-Null
+                New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+                $cfgFile = Join-Path $srcDir "app.conf"
+                [System.IO.File]::WriteAllText($cfgFile, "exported-v1", (New-Object System.Text.UTF8Encoding($false)))
+
+                $workCfg = [PSCustomObject]@{
+                    initialized = $true; defaultDestination = $destDir; maxBackups = 7; compressZip = $false
+                    targets = [PSCustomObject]@{
+                        AppConf = [PSCustomObject]@{ enabled = $true; type = "File"; source = $cfgFile }
+                    }
+                    exporters = [PSCustomObject]@{ WinGet = $false; Pip = $false; PowerShellModules = $false; Fonts = $false; UserEnvVars = $false }
+                }
+                [void](New-BackupProfile -Name "Work" -CloneFromConfig $workCfg)
+
+                $bundleZip = Join-Path $scratch "work_bundle.zip"
+                $expRes = Export-BackupBundle -DestinationPath $bundleZip -Profile "Work" -IncludeConfig -IncludeFiles -IncludeTools -CompressZip
+
+                # Verify bundle contents (profile.manifest.json, snapshot/, tools.json)
+                $extractVerify = Join-Path $scratch "bundle_verify"
+                [System.IO.Directory]::CreateDirectory($extractVerify) | Out-Null
+                Expand-ZipArchiveSafe -ZipPath $bundleZip -DestinationRoot $extractVerify
+                $hasProfileMan = Test-Path -LiteralPath (Join-Path $extractVerify "profile.manifest.json")
+                $hasToolsJson = Test-Path -LiteralPath (Join-Path $extractVerify "tools.json")
+                $hasSnapMan = Test-Path -LiteralPath (Join-Path $extractVerify "snapshot\manifest.json")
+
+                # Inject mock winget package into tools.json inside an unzipped bundle copy to test DryRun command preview deterministically
+                $toolsEdit = (Read-Utf8Text -Path (Join-Path $extractVerify "tools.json")) | ConvertFrom-Json
+                $toolsEdit.managers.winget.packages = @("Git.Git")
+                Write-Utf8Text -Path (Join-Path $extractVerify "tools.json") -Content (ConvertTo-Json -InputObject $toolsEdit -Depth 6)
+
+                # Case-insensitive conflict: profile 'Work' exists, bundle claims 'Work', try importing with -TargetProfile 'work'
+                # 1) Abort without -OnConflict
+                $script:hostLog = @()
+                $abortRes = Import-BackupBundle -BundlePath $extractVerify -TargetProfile "work"
+                $abortErr = ($script:hostLog -join "`n") -match "Profile conflict"
+
+                # 2) Abort on Overwrite without -Force
+                $script:hostLog = @()
+                $noForceRes = Import-BackupBundle -BundlePath $extractVerify -TargetProfile "work" -OnConflict "Overwrite"
+                $noForceErr = ($script:hostLog -join "`n") -match "requires -Force"
+
+                # 3) DryRun with Rename & tools command preview (must not mutate live file or create Work_imported)
+                [System.IO.File]::WriteAllText($cfgFile, "live-v2", (New-Object System.Text.UTF8Encoding($false)))
+                $script:hostLog = @()
+                $dryImp = Import-BackupBundle -BundlePath $extractVerify -TargetProfile "work" -OnConflict "Rename" -DryRun
+                $dryPreviewOut = $script:hostLog -join "`n"
+                $dryNoMutate = ([System.IO.File]::ReadAllText($cfgFile) -eq "live-v2") -and (-not (Test-Path -LiteralPath (Get-ProfileConfigPath -ProfileName "work_imported")))
+
+                # 4) Rename conflict import (restores files + creates work_imported + supports undo-restore)
+                $renImp = Import-BackupBundle -BundlePath $extractVerify -TargetProfile "work" -OnConflict "Rename" -SkipTools
+                $restoredByImport = ([System.IO.File]::ReadAllText($cfgFile) -eq "exported-v1")
+                $renamedCreated = Test-Path -LiteralPath (Get-ProfileConfigPath -ProfileName "work_imported")
+                undo-restore
+                $undoneAfterImport = ([System.IO.File]::ReadAllText($cfgFile) -eq "live-v2")
+
+                # 5) SkipConfig import (keeps Work config intact, restores files)
+                $skipImp = Import-BackupBundle -BundlePath $extractVerify -TargetProfile "work" -OnConflict "SkipConfig" -SkipTools
+                $skipRestored = ([System.IO.File]::ReadAllText($cfgFile) -eq "exported-v1")
+
+                # 6) Overwrite -Force creates .bak_<timestamp> backup of existing Work.json
+                $owImp = Import-BackupBundle -BundlePath $extractVerify -TargetProfile "work" -OnConflict "Overwrite" -Force -SkipTools
+                $workBakFiles = @(Get-ChildItem -LiteralPath (Get-ProfilesDirectory) -File -Filter "Work.json.bak_*")
+
+                $logs = @(get-backup-log -Last 30)
+                $hasExportLog = (@($logs | Where-Object { $_ -match "\[EXPORT\]" -and $_ -match "Profile=Work\b" }).Count -ge 1)
+                $hasImportLog = (@($logs | Where-Object { $_ -match "\[IMPORT\]" -and $_ -match "Profile=" }).Count -ge 1)
+
+                [PSCustomObject]@{
+                    PrefixSafe       = $prefixSafe
+                    BundleCreated    = ($null -ne $expRes -and (Test-Path -LiteralPath $bundleZip))
+                    BundlePartsOk    = ($hasProfileMan -and $hasToolsJson -and $hasSnapMan)
+                    AbortNoPolicy    = ($null -eq $abortRes -and $abortErr)
+                    AbortNoForce     = ($null -eq $noForceRes -and $noForceErr)
+                    DryRunOk         = ($dryNoMutate -and ($dryPreviewOut -match "\[INSTALL CMD\] winget install --id `"Git\.Git`""))
+                    RenameOk         = ($null -ne $renImp -and $renamedCreated -and $restoredByImport -and $undoneAfterImport)
+                    SkipConfigOk     = ($null -ne $skipImp -and $skipImp.ConfigAction -eq "Skipped(Conflict)" -and $skipRestored)
+                    OverwriteBakOk   = ($null -ne $owImp -and $workBakFiles.Count -ge 1)
+                    AuditLogsOk      = ($hasExportLog -and $hasImportLog)
+                }
+            } $script:ScratchRoot
+
+            Assert-True $res.PrefixSafe
+            Assert-True $res.BundleCreated
+            Assert-True $res.BundlePartsOk
+            Assert-True $res.AbortNoPolicy
+            Assert-True $res.AbortNoForce
+            Assert-True $res.DryRunOk
+            Assert-True $res.RenameOk
+            Assert-True $res.SkipConfigOk
+            Assert-True $res.OverwriteBakOk
+            Assert-True $res.AuditLogsOk
         }
     }
 }
