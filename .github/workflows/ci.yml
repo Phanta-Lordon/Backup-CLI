@@ -13,16 +13,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shell:
-          - pwsh
-          - powershell
+        shell: [pwsh, powershell]
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Check PowerShell AST syntax and pure ASCII compliance
-        shell: ${{ matrix.shell }}
+      - name: Check PowerShell AST syntax and pure ASCII compliance (pwsh)
+        if: matrix.shell == 'pwsh'
+        shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $psFiles = @("BackupCLI.psm1", "install.ps1", "tests/BackupCLI.Tests.ps1")
@@ -51,8 +50,53 @@ jobs:
           }
           Write-Host "AST syntax and pure ASCII checks passed."
 
-      - name: Run Pester tests
-        shell: ${{ matrix.shell }}
+      - name: Check PowerShell AST syntax and pure ASCII compliance (powershell)
+        if: matrix.shell == 'powershell'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $psFiles = @("BackupCLI.psm1", "install.ps1", "tests/BackupCLI.Tests.ps1")
+          foreach ($file in $psFiles) {
+              $errors = $null
+              [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file), [ref]$null, [ref]$errors) | Out-Null
+              if ($errors.Count -gt 0) {
+                  $errors | ForEach-Object { Write-Error "$file : $($_.Message)" }
+                  exit 1
+              }
+          }
+
+          $textFiles = @(
+              "BackupCLI.psm1",
+              "install.ps1",
+              "README.md",
+              ".gitignore",
+              "LICENSE",
+              "tests/BackupCLI.Tests.ps1",
+              ".github/workflows/ci.yml"
+          )
+          $nonAscii = @(Select-String -Path $textFiles -Pattern "[^\x00-\x7F]")
+          if ($nonAscii.Count -gt 0) {
+              $nonAscii | ForEach-Object { Write-Error "Non-ASCII character found in $($_.Path):$($_.LineNumber)" }
+              exit 1
+          }
+          Write-Host "AST syntax and pure ASCII checks passed."
+
+      - name: Run Pester tests (pwsh)
+        if: matrix.shell == 'pwsh'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $global:ProgressPreference = "SilentlyContinue"
+          Import-Module Pester -ErrorAction Stop
+          $result = Invoke-Pester -Path ".\tests\BackupCLI.Tests.ps1" -PassThru
+          if (-not $result -or $result.TotalCount -eq 0 -or $result.FailedCount -gt 0) {
+              Write-Error "Pester test run failed (Total=$($result.TotalCount), Failed=$($result.FailedCount))."
+              exit 1
+          }
+
+      - name: Run Pester tests (powershell)
+        if: matrix.shell == 'powershell'
+        shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
           $global:ProgressPreference = "SilentlyContinue"
